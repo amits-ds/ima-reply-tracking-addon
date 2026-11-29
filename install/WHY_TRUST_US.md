@@ -18,8 +18,8 @@ repository). **Which copy actually runs:** the library is used in "development m
 for everyone without a new install, and an update can reach you before it is published here. Every record you upload carries the
 library version it was made with (`libVersion`), and every public release has the library file of that version. To check the exact
 code running today, open `https://script.google.com/d/<libraryId>/edit` (the `libraryId` is in your `appsscript.json`); you have view
-access, and you can paste that copy instead. (Release 2's `Library.gs` still has an old comment near the top saying it must never be
-published; it predates the decision to publish it.)
+access, and you can paste that copy instead. (Release 2's `Library.gs` has an old comment near the top saying it must never be
+published; it predates the decision to publish it, and release 3 no longer has it.)
 
 The permissions are wider than what the code does: "connect to an external service" would allow any address, and "compose" would
 allow deleting drafts. The limits in claims 1 and 3 are kept by the code, so they hold for the code you checked.
