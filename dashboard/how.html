@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>How It Is Counted</title>
+<meta name="description" content="Definitions behind the IMA response dashboard, what cannot be verified, and how to check a published number.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Assistant:wght@400;600;700&family=Frank+Ruhl+Libre:wght@500;700&display=swap">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <a href="index.html" data-l="he">חזרה לדשבורד</a><a href="index.html" data-l="en">Back to the dashboard</a>
+    <button class="lang" id="langBtn" type="button"></button>
+  </div>
+
+  <main class="doc" data-l="he" lang="he" dir="rtl">
+    <h1>איך זה נספר ואיך בודקים</h1>
+    <p>ההגדרות כאן הוקפאו ב־29 בנובמבר 2026, לפני שהיו נתונים אמיתיים, כדי שלא יהיה אפשר להתאים אותן לתוצאות. כל שינוי מאוחר יותר יקבל תאריך משלו, וכל קובץ נתונים מציין את גרסת ההגדרות שלפיה חושב.</p>
+
+    <h2>מה נספר</h2>
+    <ul>
+      <li><b>פנייה</b> = התכתבות ב־Gmail שהחבר שלח בה הודעה להר"י ועוקב אחריה בתוסף. השעון מתחיל בהודעה הראשונה שהחבר שלח בה. תשובות שהגיעו לפני כן לא נספרות.</li>
+      <li><b>תשובה של ממש</b> = תשובה שהחבר דירג כמועילה, כלא מועילה או כסירוב לעזור. סירוב הוא תשובה: הוא אומר לחבר מה המצב. אישור קבלה, "הועבר לטיפול" או מענה אוטומטי לא עוצרים את השעון. תשובה שעוד לא דורגה גם לא עוצרת אותו, ומספר התשובות האלה מוצג ליד הכותרת.</li>
+      <li><b>שלושה שעונים</b>: הזמן עד תשובה של ממש (המספר הראשי), עד תשובה מועילה, ועד תגובה כלשהי. ההפרש בין הראשון לאחרון מראה כמה אישורי קבלה "מייפים" את התמונה.</li>
+      <li><b>הדירוג הנוכחי</b> הוא שקובע: חבר יכול לתקן דירוג, והתיקון האחרון גובר. כל התיקונים נשמרים במאגר עם תאריך.</li>
+      <li><b>פניות פתוחות</b> נספרות עד היום האחרון שבו התוסף ראה אותן (Kaplan-Meier). כך פנייה שנשלחה אתמול לא נחשבת כ"לא נענתה", ואחוזים כמו "תוך 14 יום" מחושבים בלי להטות לטובת פניות חדשות.</li>
+      <li><b>דיוק של יום</b>: הקובץ הציבורי שומר זמנים בימים שלמים. תשובה שהגיעה אחרי 3.7 ימים נספרת כתשובה עד היום הרביעי, ולכן החציון מעוגל כלפי מעלה.</li>
+      <li><b>ימי עבודה</b> = הזמן שעבר בלי שישי, שבת וחגים שהם ימי מנוחה על פי חוק, לפי שעון ישראל. ערבי חג נחשבים לימי עבודה.</li>
+      <li><b>התוצאה של כל פנייה</b> (אחת בלבד, הראשונה שמתקיימת): מועילה, נפתרה בדרך אחרת (החבר סימן שקיבל מענה בטלפון או בפגישה), לא מועילה, סירוב, רק אישור קבלה, תשובה שעוד לא דורגה, שתיקה (14 יום ויותר בלי תשובה אחרי ההודעה האחרונה של החבר), פתוחה.</li>
+      <li><b>פניות חוזרות</b> = הודעות שהחבר שלח באותה התכתבות אחרי הפנייה הראשונה ולפני התשובה של ממש הראשונה. פנייה חוזרת שנשלחה כהתכתבות חדשה נספרת כפנייה נפרדת, ולכן המספר נמוך מעט מהאמת.</li>
+      <li><b>חודש</b> = החודש שבו נשלחה הפנייה, לפי שעון ישראל. בחודשים האחרונים חלק מהפניות עוד לא הגיעו ל־14 יום, ולכן המספר שלהם עוד יכול להשתנות.</li>
+      <li><b>נמען ומי ענה</b>: הר"י מוצגת לפי תפקיד, לא לפי אדם. התפקיד נקבע לפי רשימת הנמענים של הקבוצה שהייתה בתוקף ביום השליחה; כתובת של הר"י שאינה ברשימה היא "כתובת אחרת של הר"י". תפקיד שממלא אדם אחד מוצג בשם התפקיד. פנייה שנשלחה לכמה תפקידים נספרת אצל כל אחד מהם, ולכן סכום השורות גדול ממספר הפניות.</li>
+      <li><b>שלב בקריירה</b> = מה שהחבר ציין בפרופיל (האחרון שמסר). מי שלא מסר מופיע כ"לא ידוע", ומי שבחר לא לציין מופיע כ"לא רוצה לציין".</li>
+      <li><b>כיסוי</b> = כמה מההתכתבויות עם הר"י שהתוסף מצא בתיבות הדואר של החברים נמצאות במעקב. החברים בוחרים במה לעקוב, ולכן כיסוי נמוך עלול להטות.</li>
+      <li><b>חברים עם תשובות מאומתות</b> = חברים שלפחות לתשובה אחת שלהם יש חתימת DKIM תקפה של ima.org.il. המתג בדשבורד מחשב כל מספר רק על הפניות שלהם.</li>
+      <li><b>הסתרה</b>: צירוף מסננים עם מעט פניות או מעט חברים (הסף כתוב בראש הדשבורד ובקובץ) לא מוצג בכלל. כשבפילוח מוסתרת קבוצה אחת, מוסתרת גם הקטנה שאחריה, כדי שלא יהיה אפשר לחשב אותה מהסך הכול.</li>
+    </ul>
+
+    <h2>מה אי אפשר לאמת</h2>
+    <p>השרת יודע מי העלה כל שורה (חשבון Google מאומת) ושהשורה תקינה, אבל כל אחד יכול לשנות את העותק שלו של התוסף. לכן:</p>
+    <ul>
+      <li><b>ניתן לאמת</b>: שתשובה של הר"י קיימת, מי שלח אותה, מתי, הנושא והתוכן. שרת הדואר של הר"י חותם על ההודעות שלו (DKIM), וכל אחד יכול לבדוק את החתימה מול המפתח הציבורי של ima.org.il. החתימה של הר"י לא מכסה את שדות הנמענים, ולכן אל מי נשלחה התשובה נשען על דיווח החבר.</li>
+      <li><b>לא ניתן לאמת</b>: שהפנייה של החבר נשלחה ומתי (הדואר של החבר לא נושא חתימה בשבילנו); שתיקה, "נפתרה בדרך אחרת" ונטישה (היעדר תשובה לא משאיר חתימה); הדירוג עצמו, שהוא שיקול הדעת של החבר; נתוני הכיסוי והפרופיל, שהחבר מדווח בעצמו.</li>
+    </ul>
+    <p>לכן כל מספר אפשר לראות גם רק על חברים עם תשובות מאומתות. פער גדול בין שתי הגרסאות הוא בעצמו ממצא.</p>
+
+    <h2>איך בודקים מספר שפורסם</h2>
+    <ol>
+      <li><b>המספר תואם לקובץ.</b> כל מספר בעמוד מחושב בדפדפן מקובץ הנתונים בלבד (קישור "הורדת קובץ הנתונים" בראש הדשבורד). הקוד שמחשב אותו (<code>cube.js</code>) פתוח, ואפשר להריץ אותו שוב על הקובץ.</li>
+      <li><b>הקובץ לא שונה אחרי הפרסום.</b> כל יום הקובץ נשמר גם בשם מתוארך (<code>dashboard/data/archive/&lt;תאריך&gt;.json</code>) במאגר הציבורי ב־GitHub. היסטוריית git מראה מתי כל קובץ נוסף ושאף אחד לא שונה אחר כך:
+        <pre dir="ltr">git clone https://github.com/amits-ds/ima-reply-tracking-addon
+git log --format='%h %cI %s' -- dashboard/data/archive/</pre></li>
+      <li><b>הקובץ נשען על נתונים חתומים.</b> בכל קובץ כתובים היום של החתימה היומית וה־hash שלה. כל לילה המאגר הפרטי נחתם: hash של כל השורות של אותו יום, שרשור לחתימה של היום הקודם, וכתיבה לאחסון שלא ניתן למחוק או לשנות בו. מבקר חיצוני שמקבל את השורות יכול לבדוק בכלי האימות שהן מתאימות בדיוק ל־hash שפורסם, ואז לחשב מחדש את המספרים. חתימה שפורסמה ליום מסוים לא אמורה להשתנות לעולם: אם קובץ מאוחר יותר מציין hash אחר לאותו יום, זה סימן שמשהו השתנה.</li>
+    </ol>
+  </main>
+
+  <main class="doc" data-l="en" lang="en" dir="ltr">
+    <h1>How it is counted, and how to check it</h1>
+    <p>These definitions were frozen on 29 November 2026, before any real data existed, so they cannot be fitted to the results. Any later change gets its own date, and every data file names the definitions version it was computed under.</p>
+
+    <h2>What is counted</h2>
+    <ul>
+      <li><b>An inquiry</b> is a Gmail conversation in which the member wrote to the IMA and which they track in the add-on. The clock starts at the first message the member sent in it. Replies from before that are not counted.</li>
+      <li><b>A real answer</b> is a reply the member rated helpful, unhelpful or a refusal to help. A refusal is an answer: it tells the member where things stand. A receipt, "forwarded for handling" or an auto-reply does not stop the clock. A reply not rated yet does not stop it either, and the number of such replies is shown next to the headline.</li>
+      <li><b>Three clocks</b>: time to a real answer (the headline), to a helpful answer, and to any reply. The gap between the first and the last shows how much receipts flatter the picture.</li>
+      <li><b>The current rating</b> counts: a member can correct a rating, and the latest correction wins. Every correction stays in the log with its date.</li>
+      <li><b>Open inquiries</b> count up to the last day the add-on saw them (Kaplan-Meier). So an inquiry sent yesterday is not "unanswered", and shares such as "within 14 days" are not skewed by recent inquiries.</li>
+      <li><b>One-day resolution</b>: the public file keeps times in whole days. A reply after 3.7 days counts as answered by day 4, so the median is rounded up.</li>
+      <li><b>Working days</b> leave out Fridays, Saturdays and statutory holidays, in Israel time. Holiday eves count as working days.</li>
+      <li><b>The outcome of each inquiry</b> (one only, the first that applies): helpful, resolved elsewhere (the member marked it answered by phone or in a meeting), unhelpful, refusal, receipt only, reply not rated yet, silence (14 days or more with no reply after the member's last message), open.</li>
+      <li><b>Follow-ups</b> are messages the member sent in the same conversation after the first one and before the first real answer. A follow-up sent as a new conversation counts as a separate inquiry, so this number runs slightly low.</li>
+      <li><b>Month</b> is the month the inquiry was sent, in Israel time. In the latest months some inquiries have not reached 14 days yet, so their numbers can still change.</li>
+      <li><b>Sent to and answered by</b>: the IMA is shown by position, never by person. The position comes from the group's recipient list in force on the day the inquiry was sent; an IMA address not on the list is "other IMA address". A position held by one person is shown by the position's name. An inquiry sent to several positions counts in each, so the rows add up to more than the number of inquiries.</li>
+      <li><b>Career stage</b> is what the member gave in their profile (the latest one). Members who gave none appear as "unknown"; members who chose not to say appear as "prefer not to say".</li>
+      <li><b>Coverage</b> is how much of the IMA correspondence the add-on found in members' mailboxes is tracked. Members choose what to track, so low coverage can skew the numbers.</li>
+      <li><b>Members with verified replies</b> are members with at least one reply carrying a valid DKIM signature of ima.org.il. The switch on the dashboard computes every number over their inquiries only.</li>
+      <li><b>Hiding</b>: a combination of filters with few inquiries or few members (the threshold is stated at the top of the dashboard and in the file) is not shown at all. When one group in a breakdown is hidden, the next smallest is hidden too, so it cannot be worked out from the total.</li>
+    </ul>
+
+    <h2>What cannot be verified</h2>
+    <p>The server knows who uploaded each row (a verified Google account) and that the row is well formed, but anyone can change their own copy of the add-on. So:</p>
+    <ul>
+      <li><b>Can be verified</b>: that an IMA reply exists, who sent it, when, its subject and its content. The IMA's mail server signs its messages (DKIM), and anyone can check the signature against ima.org.il's public key. The IMA's signature does not cover the recipient fields, so who a reply was addressed to rests on the member's record.</li>
+      <li><b>Cannot be verified</b>: that the member's inquiry was sent, and when (the member's own mail carries no signature for us); silence, "resolved elsewhere" and abandoned inquiries (an absence leaves nothing to sign); the rating itself, which is the member's judgment; coverage and profile figures, which members report themselves.</li>
+    </ul>
+    <p>That is why every number can also be seen for members with verified replies only. A large gap between the two is itself a finding.</p>
+
+    <h2>How to check a published number</h2>
+    <ol>
+      <li><b>The number matches the file.</b> Every number on the page is computed in the browser from the data file only (the "Download the data file" link at the top of the dashboard). The code that computes it (<code>cube.js</code>) is open, and anyone can run it again on the file.</li>
+      <li><b>The file did not change after it was published.</b> Each day the file is also kept under a dated name (<code>dashboard/data/archive/&lt;date&gt;.json</code>) in the public GitHub repository. Its git history shows when each file was added and that none was changed later:
+        <pre dir="ltr">git clone https://github.com/amits-ds/ima-reply-tracking-addon
+git log --format='%h %cI %s' -- dashboard/data/archive/</pre></li>
+      <li><b>The file rests on sealed data.</b> Each file names the day of the daily seal and its hash. Every night the private log is sealed: a hash over all of that day's rows, chained to the previous day's seal and written to storage where it cannot be deleted or changed. An outside auditor given the rows can check with the verification tool that they match the published hash exactly, then recompute the numbers. A seal published for a day should never change: if a later file names a different hash for the same day, something changed.</li>
+    </ol>
+  </main>
+</div>
+<script>
+'use strict';
+(function () {
+  let lang = 'he';
+  try { lang = localStorage.getItem('dash-lang') || 'he'; } catch (e) { /* storage blocked: Hebrew */ }
+  const apply = () => {
+    document.documentElement.lang = lang; document.documentElement.dir = lang === 'he' ? 'rtl' : 'ltr';
+    document.querySelectorAll('[data-l]').forEach((e) => { e.hidden = e.dataset.l !== lang; });
+    document.getElementById('langBtn').textContent = lang === 'he' ? 'English' : 'עברית';
+  };
+  document.getElementById('langBtn').addEventListener('click', () => {
+    lang = lang === 'he' ? 'en' : 'he'; try { localStorage.setItem('dash-lang', lang); } catch (e) { /* not kept */ } apply();
+  });
+  apply();
+})();
+</script>
+</body>
+</html>

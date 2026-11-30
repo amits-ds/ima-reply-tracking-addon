@@ -1,0 +1,82 @@
+# Goes to the PUBLIC repo as .github/workflows/dashboard-data.yml (see dashboard/README.md).
+# Daily: copies the latest aggregate cube (ima-cube-1) from the private bucket into dashboard/data/ and commits it.
+# Keyless: GitHub's OIDC token is exchanged through Workload Identity Federation for a read-only service account
+# (docs/ANALYTICS_BUILD_PLAN.md, "Hosting"). The pool only trusts this repository's main branch.
+name: dashboard-data
+
+on:
+  schedule:
+    - cron: '30 4 * * *'   # 04:30 UTC, after the 03:10 seal and the cube job
+  workflow_dispatch:
+    inputs:
+      workload_identity_provider:
+        description: 'projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider> (default: variable GCP_WIF_PROVIDER)'
+        required: false
+      service_account:
+        description: 'reader service account email (default: variable GCP_CUBE_READER_SA)'
+        required: false
+      bucket:
+        description: 'cube bucket name, without gs:// (default: variable GCP_CUBE_BUCKET)'
+        required: false
+
+permissions:
+  contents: write    # commit the data files
+  id-token: write    # GitHub OIDC token for Workload Identity Federation
+
+concurrency:
+  group: dashboard-data
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      WIF_PROVIDER: ${{ inputs.workload_identity_provider || vars.GCP_WIF_PROVIDER }}
+      READER_SA: ${{ inputs.service_account || vars.GCP_CUBE_READER_SA }}
+      BUCKET: ${{ inputs.bucket || vars.GCP_CUBE_BUCKET }}
+    steps:
+      - name: Check settings
+        run: |
+          for v in WIF_PROVIDER READER_SA BUCKET; do
+            if [ -z "${!v}" ]; then echo "::error::$v is not set (repository variable or run input)"; exit 1; fi
+          done
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.READER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Copy the latest cube
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/latest.json"
+          gcloud storage cp "gs://$BUCKET/latest.json" "$tmp"
+          # refuse anything that is not an ima-cube-1 file with a proper as-of date
+          jq -e '.format == "ima-cube-1" and (.cells | type == "array") and (.sample != true)' "$tmp" > /dev/null \
+            || { echo "::error::latest.json is not a publishable ima-cube-1 file"; exit 1; }
+          day=$(jq -r '.asOf[0:10]' "$tmp")
+          [[ "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::bad asOf: $day"; exit 1; }
+          mkdir -p dashboard/data/archive
+          archive="dashboard/data/archive/$day.json"
+          # a published day never changes: a different file for a day already archived is an error, not an update
+          if [ -f "$archive" ] && ! cmp -s "$tmp" "$archive"; then
+            echo "::error::$archive already exists with different content; not overwriting"; exit 1
+          fi
+          cp "$tmp" "$archive"
+          cp "$tmp" dashboard/data/cube.json
+          echo "DAY=$day" >> "$GITHUB_ENV"
+
+      - name: Commit if changed
+        run: |
+          set -euo pipefail
+          git add -f dashboard/data/cube.json "dashboard/data/archive/$DAY.json"
+          if git diff --cached --quiet; then echo "No change."; exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Dashboard data as of $DAY"
+          git push

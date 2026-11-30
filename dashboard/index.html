@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>IMA Response Dashboard</title>
+<meta name="description" content="How long the Israeli Medical Association takes to answer its members: aggregate figures only.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Assistant:wght@400;600;700&family=Frank+Ruhl+Libre:wght@500;700&display=swap">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<div class="proto" id="sampleBanner" hidden><div class="wrap"><span id="sampleText"></span></div></div>
+
+<div class="wrap">
+  <div class="topbar">
+    <a href="how.html" id="howLink"></a>
+    <button class="lang" id="langBtn" type="button"></button>
+  </div>
+
+  <main>
+    <section class="masthead">
+      <div class="eyebrow" id="eyebrow"></div>
+      <h1 id="h1"></h1>
+      <p class="lede" id="lede"></p>
+      <div class="stamp" id="stamp"></div>
+    </section>
+
+    <section class="collecting" id="collecting" hidden><h2 id="colTitle"></h2><p id="colText"></p></section>
+
+    <div id="dash" hidden>
+      <div class="filters" role="group" id="filters">
+        <label><span id="lPeriod"></span><select id="fPeriod"></select></label>
+        <label><span id="lTopic"></span><select id="fTopic"></select></label>
+        <label><span id="lStage"></span><select id="fStage"></select></label>
+        <label><span id="lPos"></span><select id="fPos"></select></label>
+        <label class="toggle"><input type="checkbox" id="fVerified"><span id="lVerified"></span></label>
+        <button class="reset" type="button" id="reset"></button>
+      </div>
+
+      <section class="kpis" id="kpis" aria-live="polite"></section>
+
+      <div class="grid2">
+        <article class="card">
+          <header class="headrow"><div><h2 id="kmTitle"></h2><p class="q" id="kmQ"></p></div>
+            <div class="seg" role="group" id="unitSeg"><button type="button" data-unit="cal" aria-pressed="true"></button><button type="button" data-unit="work" aria-pressed="false"></button></div></header>
+          <div class="legend" id="kmLegend"></div>
+          <div class="chart" id="km"></div>
+          <details class="how"><summary class="howS"></summary><p id="kmHow"></p></details>
+          <details class="tbl"><summary class="tblS"></summary><div class="scroll" id="kmTable"></div></details>
+        </article>
+        <article class="card">
+          <header><h2 id="outTitle"></h2><p class="q" id="outQ"></p></header>
+          <div id="outcome"></div>
+          <details class="how"><summary class="howS"></summary><p id="outHow"></p></details>
+        </article>
+      </div>
+
+      <div class="grid2">
+        <article class="card">
+          <header><h2 id="trTitle"></h2><p class="q" id="trQ"></p></header>
+          <div class="chart" id="trend"></div>
+          <details class="how"><summary class="howS"></summary><p id="trHow"></p></details>
+          <details class="tbl"><summary class="tblS"></summary><div class="scroll" id="trTable"></div></details>
+        </article>
+        <article class="card">
+          <header><h2 id="fuTitle"></h2><p class="q" id="fuQ"></p></header>
+          <div id="followups"></div>
+          <details class="how"><summary class="howS"></summary><p id="fuHow"></p></details>
+        </article>
+      </div>
+
+      <article class="card">
+        <header class="headrow">
+          <div><h2 id="brTitle"></h2><p class="q" id="brQ"></p></div>
+          <div class="seg" role="group" id="brSeg">
+            <button type="button" data-by="topic" aria-pressed="true"></button>
+            <button type="button" data-by="position" aria-pressed="false"></button>
+            <button type="button" data-by="rep" aria-pressed="false"></button>
+            <button type="button" data-by="stage" aria-pressed="false"></button>
+          </div>
+        </header>
+        <div class="bars" id="breakdown"></div>
+        <p class="posnote" id="posNote" hidden></p>
+        <details class="how"><summary class="howS"></summary><p id="brHow"></p></details>
+      </article>
+    </div>
+
+    <section class="footer" id="footer"></section>
+  </main>
+</div>
+<script src="cube.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
