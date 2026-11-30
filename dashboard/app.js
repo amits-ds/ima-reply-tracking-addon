@@ -17,7 +17,7 @@ const T = {
     k2: 'קיבלו תשובה של ממש תוך 14 יום', k2s: 'אומדן Kaplan-Meier, כולל פניות שעוד פתוחות',
     k3: 'עדיין בלי תשובה של ממש אחרי 30 יום', k3s: 'אישור קבלה בלבד לא נחשב לתשובה',
     k4: 'פניות בחישוב', k4s: (m) => `מ־${m} חברים`, notReached: 'טרם',
-    kmTitle: 'כמה עדיין מחכים, יום אחרי יום', kmQ: 'אחוז הפניות שעדיין לא קיבלו תשובה, לפי מספר הימים מאז שנשלחו.',
+    kmTitle: 'כמה קיבלו תשובה, יום אחרי יום', kmQ: 'אחוז הפניות שכבר קיבלו תשובה, לפי מספר הימים מאז שנשלחו.',
     kmHelpful: 'תשובה מועילה', unitCal: 'ימים', unitWork: 'ימי עבודה', kmDaysW: 'ימי עבודה מאז הפנייה',
     cover: (a, b) => `מההתכתבויות עם הר"י שהתוסף מצא בתיבות הדואר של החברים נמצאות במעקב (לפי ${a} מתוך ${b} החברים בבחירה הזו).`,
     coverHow: 'החברים בוחרים במה לעקוב. כיסוי נמוך יכול להטות את המספרים, למשל אם עוקבים בעיקר אחרי מקרים שהסתבכו.',
@@ -25,7 +25,7 @@ const T = {
     fuAvg: 'פניות חוזרות בממוצע לכל פנייה', fuLabels: ['בלי פנייה חוזרת', 'פעם אחת', 'פעמיים', '3 פעמים ומעלה'],
     fuHow: 'פנייה חוזרת שנשלחה כהתכתבות חדשה ב־Gmail ולא כתשובה באותה התכתבות נספרת כפנייה נפרדת, ולכן המספר כאן נמוך מעט מהאמת.',
     byRep: 'מי ענה', brQRep: 'מספר התשובות של ממש לפי התפקיד שענה, וכמה מהן היו מועילות.', brRepVal: (n, p) => `${n} תשובות · ${p} מועילות`,
-    kmSubst: 'תשובה של ממש', kmAny: 'תגובה כלשהי (כולל "התקבל")', kmDays: 'ימים מאז הפנייה', kmWaiting: 'עדיין מחכים',
+    kmSubst: 'תשובה של ממש', kmAny: 'תגובה כלשהי (כולל "התקבל")', kmDays: 'ימים מאז הפנייה', kmWaiting: 'קיבלו תשובה',
     kmHow: 'תשובה של ממש = תשובה שהחבר דירג כמועילה, כלא מועילה או כסירוב. אישור קבלה או הפניה בלי תוכן לא עוצרים את השעון. פניות שעדיין פתוחות נספרות עד היום האחרון שבו נצפו (Kaplan-Meier), כך שפניות חדשות לא מטות את התמונה. הדיוק הוא ליום: תשובה שהגיעה אחרי 3.7 ימים נספרת כתשובה עד היום הרביעי, ולכן גם החציון מעוגל כלפי מעלה ליום שלם. ימי עבודה = בלי שישי, שבת וחגים.',
     outTitle: 'איך כל פנייה הסתיימה', outQ: 'כל פנייה נספרת פעם אחת, לפי התוצאה הטובה ביותר שהגיעה.',
     o: { helpful: 'תשובה מועילה', resolved: 'נפתרה בדרך אחרת', unhelpful: 'תשובה לא מועילה', refusal: 'סירוב לעזור', 'non-answer': 'רק אישור קבלה', silent: 'שתיקה (14+ יום)', unrated: 'תשובה שעוד לא דורגה', open: 'עדיין פתוחה' },
@@ -61,7 +61,7 @@ const T = {
     k2: 'Got a real answer within 14 days', k2s: 'Kaplan-Meier estimate, open inquiries included',
     k3: 'Still no real answer after 30 days', k3s: 'a receipt alone does not count as an answer',
     k4: 'Inquiries counted', k4s: (m) => `from ${m} members`, notReached: 'not yet',
-    kmTitle: 'Still waiting, day by day', kmQ: 'Share of inquiries with no answer yet, by days since they were sent.',
+    kmTitle: 'Answered, day by day', kmQ: 'Share of inquiries that got an answer, by days since they were sent.',
     kmHelpful: 'Helpful answer', unitCal: 'Days', unitWork: 'Working days', kmDaysW: 'working days since the inquiry',
     cover: (a, b) => `of the IMA conversations the add-on found in members' mailboxes are tracked (from ${a} of the ${b} members in this selection).`,
     coverHow: 'Members choose what to track. Low coverage can skew the numbers, for example if members mostly track cases that went wrong.',
@@ -69,7 +69,7 @@ const T = {
     fuAvg: 'follow-ups per inquiry on average', fuLabels: ['No follow-up', 'Once', 'Twice', '3 times or more'],
     fuHow: 'A follow-up sent as a new Gmail conversation, not as a reply in the same one, counts as a separate inquiry, so this number runs slightly low.',
     byRep: 'Answered by', brQRep: 'Real answers by the position that gave them, and how many of them were helpful.', brRepVal: (n, p) => `${n} answers · ${p} helpful`,
-    kmSubst: 'Real answer', kmAny: 'Any reply (incl. "received")', kmDays: 'days since the inquiry', kmWaiting: 'still waiting',
+    kmSubst: 'Real answer', kmAny: 'Any reply (incl. "received")', kmDays: 'days since the inquiry', kmWaiting: 'answered',
     kmHow: 'A real answer is a reply the member rated helpful, unhelpful or a refusal. A receipt or a referral without content does not stop the clock. Open inquiries count up to the last day they were observed (Kaplan-Meier), so recent inquiries do not skew the picture. Resolution is one day: a reply after 3.7 days counts as answered by day 4, so the median is rounded up to a whole day. Working days leave out Fridays, Saturdays and holidays.',
     outTitle: 'How each inquiry ended', outQ: 'Each inquiry counts once, by the best outcome it reached.',
     o: { helpful: 'Helpful answer', resolved: 'Resolved elsewhere', unhelpful: 'Unhelpful answer', refusal: 'Refused to help', 'non-answer': 'Receipt only', silent: 'Silence (14+ days)', unrated: 'Reply not rated yet', open: 'Still open' },
@@ -135,9 +135,10 @@ function renderKpis(st) {
   }
 }
 
-// ------------------------------------------------------------------ still-waiting curve
+// ------------------------------------------------------------------ answered-so-far curve (1 - Kaplan-Meier S)
 const NS = 'http://www.w3.org/2000/svg';
 const svgEl = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const a in attrs) e.setAttribute(a, attrs[a]); return e; };
+const ans = (curve, d) => 1 - Cube.at(curve, d);   // share answered by day d
 function renderKm(st) {
   const box = $('km'); box.replaceChildren();
   const lg = $('kmLegend'); lg.replaceChildren();
@@ -161,9 +162,9 @@ function renderKm(st) {
   svg.append(svgEl('line', { x1: L, x2: L + pw, y1: Tm + ph, y2: Tm + ph, stroke: 'var(--axis)', 'stroke-width': 1 }));
   const ends = [];
   for (const [col, curve] of series) {
-    let p = `M${x(0)},${y(1)}`;
-    for (let d = 1; d <= H; d++) p += `H${x(d)}V${y(Cube.at(curve, d))}`;
-    const last = Cube.at(curve, H);
+    let p = `M${x(0)},${y(0)}`;
+    for (let d = 1; d <= H; d++) p += `H${x(d)}V${y(ans(curve, d))}`;
+    const last = ans(curve, H);
     svg.append(svgEl('path', { d: p, fill: 'none', stroke: `var(${col})`, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
     svg.append(svgEl('circle', { cx: x(H), cy: y(last), r: 4, fill: `var(${col})`, stroke: 'var(--card)', 'stroke-width': 2 }));
     ends.push([y(last), last]);
@@ -182,7 +183,7 @@ function renderKm(st) {
     tip.replaceChildren(el('div', '', `${W_ ? t('unitWork') : t('day')} ${d} · ${t('kmWaiting')}`));
     for (const [col, curve, label] of series.slice().reverse()) {
       const r = el('div', 'row'); const k = el('i', 'k'); k.style.borderColor = `var(${col})`;
-      r.append(k, el('strong', '', pct(Cube.at(curve, d))), el('span', '', label)); tip.append(r);
+      r.append(k, el('strong', '', pct(ans(curve, d))), el('span', '', label)); tip.append(r);
     }
     tip.hidden = false;
     const bw = box.clientWidth, px = (x(d) / W) * bw; tip.style.top = '8px';
@@ -200,7 +201,7 @@ function renderKm(st) {
   const tb = el('table'); const hr = el('tr');
   hr.append(el('th', '', t(W_ ? 'unitWork' : 'day')), ...series.slice().reverse().map((s) => el('th', '', s[2]))); tb.append(hr);
   for (const d of [1, 3, 7, 14, 21, 30, 45, 60].filter((d) => d <= H)) {
-    const r = el('tr'); r.append(el('td', 'n', d), ...series.slice().reverse().map((s) => el('td', 'n', pct(Cube.at(s[1], d))))); tb.append(r);
+    const r = el('tr'); r.append(el('td', 'n', d), ...series.slice().reverse().map((s) => el('td', 'n', pct(ans(s[1], d))))); tb.append(r);
   }
   $('kmTable').replaceChildren(tb);
 }
