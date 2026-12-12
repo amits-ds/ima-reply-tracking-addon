@@ -101,6 +101,7 @@
     <ul>
       <li><b>No reply after 14 days:</b> if your last message in a tracked conversation has had no answer for 14 days, a "no reply" record is added. If the IMA answers later, the reply is logged as usual. If you got an answer another way, press <b class="ui" data-key="btn.resolved">Resolved</b>.</li>
       <li><b>Coverage counts:</b> when the add-on checks your mailbox, it records how many conversations with the IMA it found, how many you track, how many you marked as not an inquiry, and how many are still waiting for an answer. Only numbers: no subjects, no addresses. They show that the log is not only a selection of the bad cases.</li>
+      <li><b>Stopping tracking:</b> if you stop tracking a conversation, a dated record is added that holds only the conversation's ID. The earlier records stay, marked "not an inquiry", and no longer count in the results. If you track it again, a new record is added and the earlier ratings come back. Analysts see how many conversations each member stopped tracking.</li>
       <li><b>Changed ratings:</b> if you change a rating, a new dated record is added. The earlier one stays, and the latest one counts.</li>
     </ul>
   </details>
@@ -115,6 +116,18 @@
       <li>whether you hold any role in the IMA (committee, representative or staff).</li>
     </ul>
     <p>Every question has "prefer not to say". You can change your answers in Settings; the latest answers count.</p>
+  </details>
+
+  <details id="campaigns">
+    <summary>Campaigns: what is recorded</summary>
+    <ul>
+      <li><b>When you join</b> a campaign, one record is added: that you joined, the campaign's code name, and the time. Nothing is sent to the IMA.</li>
+      <li><b>When you send</b> an inquiry that belongs to a campaign, its record carries the campaign's code name.</li>
+      <li><b>How the text was made:</b> for every inquiry written with the add-on (a campaign, a group template or a follow-up), one word: <i>template</i> (sent as offered), <i>edited</i> (changed by you), <i>gemini</i> (rewritten by Gemini and sent unchanged) or <i>gemini_edited</i> (rewritten by Gemini, then changed by you). <b>Never the text itself.</b></li>
+      <li><b>Not recorded:</b> pressing <b class="ui" data-key="camp.notForMe">Not for me</b>, or seeing a campaign. This stays on your computer.</li>
+      <li><b>Group totals</b> (members who joined, inquiries sent, answered) are shown to members and to the campaign managers, only for the whole group, and are hidden while the numbers are small. Managers see no list of members and no addresses.</li>
+      <li><b>Messages and reminders</b> come to you through your own add-on. The group does not hold your address for them and sends no email itself. If you use Gemini to rewrite a campaign text, the same rules as for any template apply (see <a href="#gemini">above</a>).</li>
+    </ul>
   </details>
 
   <details id="gemini">

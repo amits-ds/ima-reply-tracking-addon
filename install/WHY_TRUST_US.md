@@ -47,8 +47,9 @@ allow deleting drafts. The limits in claims 1 and 3 are kept by the code, so the
    `EVENT_FIELDS`: your address, the IMA addresses the inquiry went to, the topic you picked from the group's list, the kind of
    record, a value (your rating, or a status), the email's date, Gmail's conversation id, Gemini's suggested rating and its explanation (only if you use Gemini;
    the explanation is one sentence saying what the reply says, so it is a summary of the reply's content), your final rating, a record id, the email's Message-ID, the IMA sender's address, a SHA-256
-   fingerprint of the original email (not the email), a fingerprint of the rubric, and, for IMA replies, the authenticity evidence
-   described in claim 5. No body text, no attachment, no subject line except as claim 5 says.
+   fingerprint of the original email (not the email), a fingerprint of the rubric, for IMA replies the authenticity evidence
+   described in claim 5, and (from release 4) on your own sent messages the id of a group campaign you joined and one word saying
+   whether you sent the campaign's offered text as is, edited it, or had Gemini rewrite it (`campaignId`, `textOrigin`; never the text). No body text, no attachment, no subject line except as claim 5 says.
 5. **For IMA replies, it uploads the headers the IMA's mail server signed, not the body.** `authEvidenceFromRaw` copies the
    `DKIM-Signature` header and the headers it covers (usually From, Date, **Subject**, Message-ID; whatever the signature covers, which can include To and Cc), plus Gmail's own
    `Authentication-Results` header, so anyone can later check that
@@ -56,8 +57,9 @@ allow deleting drafts. The limits in claims 1 and 3 are kept by the code, so the
 6. **Only conversations you chose.** A conversation enters the log only after you track it (the triage card, the "Track" button
    beside an email, or a message you sent from the add-on), or when you restore your own history (`saveTriagePage_`,
    `onConfirmTopic`, `onCtxTrack`, `onSendFinal`, `settleDrafts_`, `onRestoreHistory`). Besides those records it uploads only
-   counts (how many IMA conversations it saw and how many you track: `buildCoverageHeartbeatEvent`) and, if you fill it, your
-   optional profile (pick-lists only: `buildProfileEvent`).
+   counts (how many IMA conversations it saw and how many you track: `buildCoverageHeartbeatEvent`), if you fill it, your
+   optional profile (pick-lists only: `buildProfileEvent`), that you joined a group campaign (`buildJoinEvent`; "Not for me" is
+   never logged), and that you stopped or resumed tracking a conversation (`buildUntrackEvent`, from release 4).
 7. **Your identity.** Each call to the gateway carries Google's sign-in token for your account (`identityToken` in `Code.gs`), so
    the gateway knows the records are yours. It proves your email address; it is not a password and gives no access to your account.
 8. **Gemini gets email text, only with your own key.** With a key, the text of tracked conversations (your messages and the IMA's
@@ -76,11 +78,13 @@ allow deleting drafts. The limits in claims 1 and 3 are kept by the code, so the
    It is off for the group today.
 
 ### What it does on its own
-10. **It sends email only when you press Send, plus one reminder to yourself.** Messages to the IMA go out only from the confirmation
+10. **It sends email only when you press Send, plus reminders to yourself.** Messages to the IMA go out only from the confirmation
     step you click (`onSendFinal` -> `sendComposedEmail`, which calls `sendFollowup` for a follow-up), or you send a draft yourself in Gmail ("Open in Gmail" creates that draft in your mailbox: `onOpenInGmail`). A follow-up is
     also copied (Cc) to everyone else on the conversation's last message (`followupRecipients`); the confirmation card lists both
-    To and Cc before you press Send (`followupRoute`, from release 3). The only automatic email is a weekly
-    reminder from you to you, when items have waited a week, and you can switch it off (`maybeSendReminder_`, `sendReminder_`).
+    To and Cc before you press Send (`followupRoute`, from release 3). The only automatic emails go from you to you: a weekly
+    reminder when items have waited a week (`maybeSendReminder_`, `sendReminder_`), and, from release 4, at most one campaign email a
+    day (a group message, or a nudge for a campaign you joined and have not written yet: `maybeSendCampaignMail_`). Both can be
+    switched off in Settings.
 11. **One background job.** One timer every two hours (`lightCheckTrigger`, installed by `maybeScan_`): it looks for new messages in
     tracked conversations, once a day scans for new IMA conversations, records an automatic "no reply" when the IMA has not
     answered 14 days after your last message (`autoSilence_`), and uploads records that are waiting. Switching the daily check off in

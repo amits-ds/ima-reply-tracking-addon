@@ -19,12 +19,12 @@
 // DEVELOPMENT TOOLS (the "Test Gemini on sample cases" button and its upload of results). false in git and in every release; tools/sync_all.py
 // switches it on in the TEST copy only, and `tools/release.py check` refuses a production push if it is not false here.
 const DEV_TOOLS = false;
-const CODE_VERSION = 'v3'; // bump whenever you redistribute this Code.gs / appsscript.json
+const CODE_VERSION = 'v4'; // bump whenever you redistribute this Code.gs / appsscript.json
 
 // ======================= VERSION CHECK (cached 6h so the homepage stays fast) =======================
 function checkVersions() {
   const cache = CacheService.getUserCache();
-  const cacheKey = 'verNotices_' + lang_();
+  const cacheKey = 'verNotices_' + CODE_VERSION + '_' + lang_();   // the version too: after an update the old version's notice must not be reused
   try { const hit = cache.get(cacheKey); if (hit) return JSON.parse(hit); } catch (e) { /* ignore */ }
   const notices = [];
   try {
@@ -181,6 +181,7 @@ function compactRegistry_(budgetMs) {
     if (!mark) continue;
     const small = { topic: entry.topic || '', recipients: entry.recipients || '', subject: entry.subject || '', closed: true, lastReported: mark, compacted: true };
     if (entry.status) small.status = entry.status;
+    if (entry.campaignId) small.campaignId = entry.campaignId;   // campaigns: later rows of the conversation keep their campaign
     saveThread(id, small);
     compacted++;
   }
@@ -355,12 +356,13 @@ function flushOutbox(opts) {
       batchKeys.forEach((k, i) => {
         const r = byId[events[i].eventId];
         if (!r) return;   // not acknowledged: keep it queued
-        if (r.status === 'accepted') { total.sent++; UP.deleteProperty(k); progressed++; }
-        else if (r.status === 'duplicate') { total.duplicates++; UP.deleteProperty(k); progressed++; }
+        if (r.status === 'accepted') { total.sent++; UP.deleteProperty(k); progressed++; markerDone_(events[i]); }
+        else if (r.status === 'duplicate') { total.duplicates++; UP.deleteProperty(k); progressed++; markerDone_(events[i]); }
         else {
           total.rejected++; progressed++;
           UP.setProperty('x_' + k.slice(2), JSON.stringify({ event: events[i], reason: r.reason || 'rejected', at: new Date().toISOString() }));
           UP.deleteProperty(k);
+          markerRefused_(events[i]);   // an untrack marker the log refuses undoes the local change (UNTRACK.md section 6)
         }
       });
       if (!progressed) { total.error = t('err.noAck'); setUploadStatus({ ok: false, error: total.error }); return total; }
@@ -557,6 +559,133 @@ function addDeclined_(ids) {
   putBlob('declined', cur.slice(-2000));
 }
 
+// ======================= STOP TRACKING (docs/features/UNTRACK.md) =======================
+// "This is not an inquiry" for a conversation that was already tracked. The group log only grows, so the add-on queues a marker row
+// (kind `untrack`, value untracked | tracked; the latest one per conversation decides) and forgets the conversation locally:
+//   blob `untrackedIds` = thread ids whose latest marker is `untracked` (last 2000); the source of truth on this side. They are also in `declined`.
+//   blob `untracked`    = { <threadId>: entry }, a saved copy of the registry entry (last 100) so tracking it again brings the ratings back.
+//                         `pendingMarker` is set until the marker has uploaded.
+// The live registry (`t_<id>`) is the gate: a trigger that started before the click may write a stale entry back, so purgeUntracked_() runs
+// at the start of every check and of the home card.
+const UNTRACKED_IDS_MAX = 2000;
+const UNTRACKED_COPIES_MAX = 100;
+function untrackedIds_() { return getBlob('untrackedIds', []); }
+function untrackedCopies_() { return getBlob('untracked', {}); }
+function addUntrackedId_(id) {
+  const cur = untrackedIds_();
+  if (cur.indexOf(id) === -1) cur.push(id);
+  putBlob('untrackedIds', cur.slice(-UNTRACKED_IDS_MAX));
+}
+function removeIdFrom_(blob, id) {
+  const cur = getBlob(blob, []);
+  if (cur.indexOf(id) !== -1) putBlob(blob, cur.filter(x => x !== id));
+}
+/** Deletes the live registry entry and the evidence waiting entry of every untracked conversation (a stale write-back may have restored them). */
+function purgeUntracked_() {
+  untrackedIds_().forEach(id => {
+    if (UP.getProperty('t_' + id) !== null) UP.deleteProperty('t_' + id);
+    if (UP.getProperty('ev_' + id) !== null) UP.deleteProperty('ev_' + id);
+  });
+}
+/**
+ * What tracking an untracked conversation again brings back: { full, fields }. `full` = the saved copy (a whole entry); otherwise the group
+ * log's summary of the conversation (done, tags, closed, status, recipients, silentSince). null when neither can be had (log unreachable, or
+ * it has nothing): the caller then tracks nothing.
+ */
+function retrackBase_(id) {
+  const saved = untrackedCopies_()[id];
+  if (saved) { const f = Object.assign({}, saved); delete f.pendingMarker; return { full: true, fields: f }; }
+  try {
+    const r = ReplyTrackingLib.fetchHistory(identityToken(), CODE_VERSION, id);
+    const h = r && r.ok && (r.threads || []).filter(x => x.threadId === id)[0];
+    if (!h) return null;
+    const f = { closed: !!h.closed, done: h.done || [], tags: h.tags || {} };
+    if (h.recipients) f.recipients = h.recipients;
+    if (h.status) f.status = h.status;
+    if (h.silentSince) f.silentSince = h.silentSince;
+    if (h.campaignId) f.campaignId = h.campaignId;              // the log's restore names the campaign of its first sent row
+    return { full: false, fields: f };
+  } catch (err) { return null; }
+}
+/**
+ * THE one way to start tracking a conversation: every path that creates a registry entry goes through here (triage and search, the topic
+ * step, the card beside an email, a draft that was sent, a new inquiry sent from the panel, campaigns). `entry` = an entry the caller already
+ * built (else it is built from Gmail). Returns the saved entry, or null when nothing was changed because the conversation was untracked and
+ * its earlier entry could not be fetched from the group log (callers say `untrack.offline`). `base` = a retrackBase_ the caller already has.
+ * An untracked conversation comes back with its earlier entry (done, tags...), the chosen topic, and a `tracked` marker in the outbox.
+ */
+function trackThread_(id, topic, entry, base) {
+  if (untrackedIds_().indexOf(id) === -1) {
+    const e = entry || cfgLib_().buildThreadRegistration(id, topic);
+    saveThread(id, e);
+    removeIdFrom_('declined', id);
+    return e;
+  }
+  base = base || retrackBase_(id);
+  if (!base) return null;
+  const fresh = base.full ? (entry || {}) : (entry || cfgLib_().buildThreadRegistration(id, topic));   // from the log: the subject comes from Gmail now
+  const restored = Object.assign({}, fresh, base.fields, { topic: topic || base.fields.topic || fresh.topic || '' });
+  enqueueEvent(ReplyTrackingLib.buildUntrackEvent(id, myEmail(), 'tracked'));   // may throw (outbox full): nothing has been changed yet
+  saveThread(id, restored);
+  removeIdFrom_('untrackedIds', id);
+  removeIdFrom_('declined', id);
+  const cm = restored.campaignId ? campMap_() : null;
+  if (cm && cm[restored.campaignId] && !cm[restored.campaignId].threadId) {   // never take over a campaign sent from another conversation
+    cm[restored.campaignId].sentAt = restored.sentAt || new Date().toISOString(); cm[restored.campaignId].threadId = id;   // entries keep no sent time: now, as campMarkSent_ does
+    putBlob('camp', cm);
+  }
+  const copies = untrackedCopies_();
+  if (copies[id]) { delete copies[id]; putBlob('untracked', copies); }
+  return restored;
+}
+/** An untrack marker was accepted by the log: its saved copy is no longer waiting on it. */
+function markerDone_(ev) {
+  if (!ev || ev.kind !== 'untrack' || ev.value !== 'untracked') return;
+  try {
+    const copies = untrackedCopies_();
+    if (copies[ev.threadId] && copies[ev.threadId].pendingMarker) { delete copies[ev.threadId].pendingMarker; putBlob('untracked', copies); }
+  } catch (err) { /* the flag only marks "not uploaded yet" */ }
+}
+/**
+ * The log refused an untrack marker (flushOutbox's rejected branch): the add-on and the log must not disagree, so the local change is undone.
+ * untracked -> the conversation is tracked again (home says so once); tracked -> it stays untracked. Ignored when the member has changed
+ * the conversation since (a later marker decides).
+ */
+function markerRefused_(ev) {
+  if (!ev || ev.kind !== 'untrack') return;
+  const id = ev.threadId;
+  try {
+    const inIds = untrackedIds_().indexOf(id) !== -1;
+    if (ev.value === 'untracked' && inIds) {
+      const copies = untrackedCopies_(), copy = copies[id];
+      removeIdFrom_('untrackedIds', id);
+      removeIdFrom_('declined', id);
+      if (copy) {
+        delete copy.pendingMarker;
+        if (UP.getProperty('t_' + id) === null) saveThread(id, copy);
+        delete copies[id];
+        putBlob('untracked', copies);
+      }
+      const shown = getBlob('untrackRefused', []);
+      shown.push({ threadId: id, subject: (copy && copy.subject) || '' });
+      putBlob('untrackRefused', shown.slice(-5));
+    } else if (ev.value === 'tracked' && !inIds) {
+      addUntrackedId_(id);
+      addDeclined_([id]);
+      UP.deleteProperty('t_' + id);
+    }
+  } catch (err) { /* purgeUntracked_ and the next restore set things right */ }
+}
+/** Home: one row per refused marker, shown once (the conversation is tracked again; tapping opens its card). null when there is none. */
+function untrackRefusedSection_() {
+  const list = getBlob('untrackRefused', []);
+  if (!list.length) return null;
+  delBlob('untrackRefused');
+  const s = CardService.newCardSection();
+  list.forEach(x => s.addWidget(row_({ icon: 'warning', text: ui(t('untrack.refused', userText(esc(x.subject || t('lbl.noSubject'))))), fn: 'onThread', params: { threadId: x.threadId } })));
+  return s;
+}
+
 /** Multi-value widgets (checkboxes) only deliver ALL their values via commonEventObject.formInputs; e.formInput is a first-value-only legacy view. */
 function formValues(e, name) {
   const ci = e.commonEventObject && e.commonEventObject.formInputs;
@@ -593,6 +722,7 @@ function maybeAutoFlush() {
 function onHomepage(e) {
   noteLocale_(e);
   if (!welcomeDone_()) return buildWelcomeCard(1);
+  try { purgeUntracked_(); } catch (err) { /* the next check does it */ }   // a stale write-back may have restored an untracked conversation
   try { maybeAutoFlush(); } catch (err) { /* never block the home card */ }
   try { maybeScan_(); } catch (err) { /* never block the home card */ }
   try { settleDrafts_(); } catch (err) { /* a draft sent from Gmail is picked up next time */ }
@@ -603,6 +733,7 @@ function onHomepage(e) {
   addMenu_(builder);
   const problems = problemSection_();
   if (problems) builder.addSection(problems);
+  try { const refused = untrackRefusedSection_(); if (refused) builder.addSection(refused); } catch (err) { /* never block the home card */ }
 
   const replies = scan ? (scan.newReplies !== undefined ? scan.newReplies : scan.newMessages) || 0 : 0;
   const threads = scan ? scan.newThreads || 0 : 0;
@@ -613,8 +744,13 @@ function onHomepage(e) {
   if (checkIsStale_(scan)) needs.addWidget(row_({ icon: 'update', text: ui(lastCheck ? t('home.staleCheck', whenText_(lastCheck)) : t('home.notChecked')), bottom: ui(t('home.staleHint')), fn: 'onCheckNow', endIcon: fwd }));
   if (replies) needs.addWidget(row_({ icon: 'reply', text: ui('<b>' + (replies === 1 ? t('home.replyToRate') : t('home.repliesToRate', replies)) + '</b>'), bottom: ui(t('home.repliesHint')), fn: 'onReview', endIcon: fwd }));
   if (threads) needs.addWidget(row_({ icon: 'move_to_inbox', text: ui('<b>' + (threads === 1 ? t('home.newConv') : t('home.newConvs', threads)) + '</b>'), bottom: ui(t('home.newConvsHint')), fn: 'onReview', endIcon: fwd }));
-  if (!replies && !threads) needs.addWidget(row_({ icon: 'check_circle', text: ui(t('home.nothingNeeds')) }));
+  let follow = [];
+  try { follow = campFollowRows_(); } catch (err) { /* never block the home card */ }
+  follow.forEach(f => needs.addWidget(row_({ icon: 'reply', text: ui('<b>' + t('camp.followRow', userText(esc(f.title))) + '</b>'), bottom: ui(t('camp.followHint', f.days)), fn: 'onFollowupFor', params: { threadId: f.threadId }, endIcon: fwd })));
+  if (!replies && !threads && !follow.length) needs.addWidget(row_({ icon: 'check_circle', text: ui(t('home.nothingNeeds')) }));
   builder.addSection(needs);
+  try { const msgs = campBannerSection_(); if (msgs) builder.addSection(msgs); } catch (err) { /* never block the home card */ }
+  try { const camps = campaignsSection_(); if (camps) builder.addSection(camps); } catch (err) { /* never block the home card */ }
 
   const inq = CardService.newCardSection().setHeader(ui(t('home.inqHeader')));
   const sum = inquirySummary_();
@@ -644,6 +780,7 @@ function onCheckNow() {
   try {
     if (configRefreshQuick_()) { try { ensureConfig_({ refresh: true }); } catch (e) { /* the saved copy stays in use */ } }
     const s = runDailyScan_('home');
+    try { campRefresh_(); } catch (e) { /* the saved campaign totals stay */ }
     const n = (s.newReplies || 0) + (s.newThreads || 0);
     return noteAndUpdate(n === 1 ? t('home.checkedOne') : n ? t('home.checkedFound', n) : t('home.checkedNothing'), onHomepage());
   } catch (err) { return pushTo(buildErrorCard(err)); }
@@ -682,6 +819,7 @@ function onUploadNow() {
 const SCAN_STALE_MS = 26 * 3600 * 1000;
 function getScanState() { try { return JSON.parse(UP.getProperty('scanState') || 'null'); } catch (e) { return null; } }
 function runDailyScan_(source) {
+  try { purgeUntracked_(); } catch (e) { /* next check */ }   // before the registry is read: a stale write-back may have restored an untracked conversation
   try { settleDrafts_(); } catch (e) { /* next check */ }
   const map = getThreadMap();
   const s = cfgLib_().scanSummary(map, declinedIds_(), UP.getProperty('olderLeft') ? recentCutoff_() : null);   // { newThreads, olderThreads, newMessages, newReplies, unionThreadsFound, registered, declined, capped }
@@ -729,6 +867,8 @@ function dailyScanTrigger() {
   try { ensureConfig_({ refresh: true }); } catch (e) { /* the saved copy stays in use */ }
   try { scan = runDailyScan_('daily'); } catch (e) { /* try again tomorrow */ }
   try { if (scan) maybeSendReminder_(scan); } catch (e) { /* a reminder failure never breaks the daily check */ }
+  try { campRefresh_(); } catch (e) { /* the saved totals stay */ }
+  try { maybeSendCampaignMail_(); } catch (e) { /* a campaign email failure never breaks the daily check; tried again at the next check */ }
   try { flushOutbox({ maxMs: 60000 }); } catch (e) { /* events stay queued */ }
   try { purgeRejected_(); } catch (e) { /* next day */ }
   try { compactRegistry_(20000); } catch (e) { /* next day */ }
@@ -771,15 +911,18 @@ function maybeSendReminder_(scan) {
 }
 /** Sends the reminder to the member's own address (draft + send: covered by gmail.compose, no gmail.send scope). */
 function sendReminder_(replies, threads) {
-  const me = myEmail();
-  if (!me) throw new Error('no email address');
   const lines = [t('remind.intro'), ''];
   if (replies) lines.push('- ' + (replies === 1 ? t('remind.reply') : t('remind.replies', replies)));
   if (threads) lines.push('- ' + (threads === 1 ? t('remind.conv') : t('remind.convs', threads)));
   lines.push('', t('remind.open'), GMAIL_URL, '', t('remind.footer'));
-  const body = lines.join('\n');
+  sendOwnMail_(t('remind.subject'), lines.join('\n'));
+}
+/** An email to the member's own address (draft + send: covered by gmail.compose, no gmail.send scope); right to left in Hebrew. */
+function sendOwnMail_(subject, body) {
+  const me = myEmail();
+  if (!me) throw new Error('no email address');
   const opts = isRtl_() ? { htmlBody: rtlHtml_(body).replace(GMAIL_URL, '<a href="' + GMAIL_URL + '">' + GMAIL_URL + '</a>') } : {};
-  GmailApp.createDraft(me, t('remind.subject'), body, opts).send();
+  GmailApp.createDraft(me, subject, body, opts).send();
 }
 /**
  * ONE time-based trigger per member (clicked in Gmail 23 Nov 2026): an add-on may hold only "one trigger of each type, per user, per
@@ -811,12 +954,15 @@ function lightCheckTrigger() {
   if (!s || !s.at || !(Date.now() - Date.parse(s.at) < DAILY_SCAN_DUE_MS)) return dailyScanTrigger();
   try { ensureConfig_({ refresh: true }); } catch (e) { /* the saved copy stays in use */ }
   try { lightCheck_(); } catch (e) { /* next run */ }
+  try { campRefresh_(); } catch (e) { /* the saved totals stay */ }
+  try { maybeSendCampaignMail_(); } catch (e) { /* tried again at the next check */ }
   try { flushOutbox({ maxMs: 30000 }); } catch (e) { /* events stay queued */ }
   try { evRun_(EV_RUN_MS); } catch (e) { /* the waiting list stays; next run */ }   // the evidence upload's background pass
 }
 /** Refreshes only "replies to rate" (and the touched threads' states) in scanState; keeps the daily scan's other counts. */
 function lightCheck_() {
   const t0 = Date.now();
+  try { purgeUntracked_(); } catch (e) { /* next check */ }
   const s = getScanState();
   if (!s) return null;                                  // no daily scan yet: the first full scan comes from the trigger or "Check now"
   const map = getThreadMap();
@@ -1045,7 +1191,15 @@ function saveTriagePage_(e) {
     else if (v) on.push({ id: c.threadId, topic: v });
     else later.push(c.threadId);                       // "Decide later": not tracked, not declined; offered again next time
   });
-  on.forEach(x => saveThread(x.id, cfgLib_().buildThreadRegistration(x.id, x.topic)));
+  // Search can offer a conversation the member stopped tracking: tracking it again needs its earlier entry (saved copy or the group log).
+  // Check them all first, so an unreachable log changes nothing on this page.
+  const untracked = untrackedIds_(), bases = {};
+  for (const x of on) {
+    if (untracked.indexOf(x.id) === -1) continue;
+    bases[x.id] = retrackBase_(x.id);
+    if (!bases[x.id]) return { error: t('untrack.offline') };
+  }
+  on.forEach(x => trackThread_(x.id, x.topic, null, bases[x.id]));
   if (off.length) addDeclined_(off);
   if (tr.scope === 'search') {      // tracked or declined from search: they no longer wait as home's "new conversations" (IMA ones only)
     const decided = on.map(x => x.id).concat(off);
@@ -1334,7 +1488,7 @@ function onConfirmTopic(e) {
   const topic = formValue(e, 'topic');
   if (!topic) return note(t('topic.pick'));
   try {
-    saveThread(p.threadId, cfgLib_().buildThreadRegistration(p.threadId, topic));
+    if (!trackThread_(p.threadId, topic)) return note(t('untrack.offline'));   // an untracked conversation whose earlier entry cannot be fetched: nothing changed, the step stays
     bumpStat_('added');
     setSessionIndex(sess.index + 1);
     return updateTo(buildStepCard());
@@ -1906,9 +2060,102 @@ function buildThreadCard(threadId) {
 
   const det = CardService.newCardSection().setHeader(ui(t('thr.details'))).setCollapsible(true).setNumUncollapsibleWidgets(0);
   if (entry) det.addWidget(para(t('thr.detailsText', esc(entry.topic || ''), esc(entry.recipients || ''))));
-  det.addWidget(CardService.newTextButton().setText(ui(t('thr.openGmail'))).setOpenLink(CardService.newOpenLink().setUrl('https://mail.google.com/mail/#all/' + threadId)));
+  const openGmail = CardService.newTextButton().setText(ui(t('thr.openGmail'))).setOpenLink(CardService.newOpenLink().setUrl('https://mail.google.com/mail/#all/' + threadId));
+  // "Stop tracking" lives here, folded and outlined like "Open in Gmail": never on the home card, never under "Next step" (owner, 10 Dec 2026)
+  det.addWidget(entry ? buttonPair(openGmail, button(t('thr.untrack'), 'onUntrackAsk', { threadId: threadId })) : openGmail);
   builder.addSection(det);
   return builder.build();
+}
+/** "Stop tracking": the confirmation card (nothing is changed until the member confirms). */
+function onUntrackAsk(e) {
+  try {
+    const id = e.parameters.threadId;
+    if (!getThreadMap()[id]) return note(t('err.notRegistered'));
+    return pushTo(buildUntrackCard_(id));
+  } catch (err) { return pushTo(buildErrorCard(err)); }
+}
+function buildUntrackCard_(threadId) {
+  const entry = getThreadMap()[threadId] || {};
+  const builder = CardService.newCardBuilder();
+  builder.setHeader(header(t('untrack.title'), userText(entry.subject || t('lbl.noSubject'))));
+  builder.addSection(CardService.newCardSection().addWidget(para(t('untrack.body'))));
+  footer_(builder, button(t('untrack.yes'), 'onUntrackConfirm', { threadId: threadId }), button(t('untrack.back'), 'onBackToDraft'));   // onBackToDraft = popCard
+  return builder.build();
+}
+/** Removes `id` from the cached lists and the review in progress; every list that holds a step or a state of the conversation. */
+function untrackCleanup_(id) {
+  const states = getBlob('inqState', null);
+  if (states && states.states && states.states[id]) { delete states.states[id]; putBlob('inqState', states); }
+  ['flagged', 'waiting', 'autoNew'].forEach(name => {
+    const list = getBlob(name, null);
+    if (list && list.some(x => x.threadId === id)) putBlob(name, list.filter(x => x.threadId !== id));
+  });
+  const fin = getBlob('finData', null);
+  if (fin && (fin.auto || []).some(x => x.threadId === id)) { fin.auto = fin.auto.filter(x => x.threadId !== id); putBlob('finData', fin); }
+  const tr = getBlob('triage', null);
+  if (tr) {
+    const inList = x => x.threadId === id;
+    if ((tr.list || []).some(inList) || (tr.rest || []).some(inList) || (tr.newIds || []).indexOf(id) !== -1 || (tr.later || []).indexOf(id) !== -1) {
+      tr.list = (tr.list || []).filter(x => !inList(x));
+      if (tr.rest) tr.rest = tr.rest.filter(x => !inList(x));
+      tr.newIds = (tr.newIds || []).filter(x => x !== id);
+      tr.later = (tr.later || []).filter(x => x !== id);
+      putBlob('triage', tr);
+    }
+  }
+  const ai = getBlob('triageAI', null);
+  if (ai && ai[id]) { delete ai[id]; putBlob('triageAI', ai); }
+  const drafts = getBlob('pendDrafts', null);
+  if (drafts && drafts.some(x => x.threadId === id)) putBlob('pendDrafts', drafts.filter(x => x.threadId !== id));
+  // The review in progress: drop this conversation's steps; the position moves back by the dropped steps that came before it.
+  const sess = loadSession();
+  if (sess.queue.some(s => s.threadId === id)) {
+    const before = sess.queue.slice(0, sess.index).filter(s => s.threadId === id).length;
+    putBlob('sessionQueue', sess.queue.filter(s => s.threadId !== id));
+    setSessionIndex(Math.max(0, sess.index - before));
+  }
+  if (UP.getProperty('sessReturn') === id) UP.deleteProperty('sessReturn');
+}
+/**
+ * Confirmed. NO user lock (flushOutbox holds it for 20-60 s, and this never replaces an `o_` event). In this order, so that a failure leaves the
+ * conversation as it was: 1 still tracked? 2 queue the marker (outbox full: error, nothing changed) 3 save a copy 4 untrackedIds + declined
+ * 5 delete the registry and evidence entries (NOT `evDone`: the uploaded files stay, and a re-track must not upload everything again) 6 clean
+ * the lists 7 campaign state 8 home.
+ */
+function onUntrackConfirm(e) {
+  try {
+    const id = e.parameters.threadId;
+    UP.refresh();
+    const raw = UP.getProperty('t_' + id);
+    if (raw === null) return onBackToHomeAfter_(null);   // already stopped (a double tap): just go home
+    const entry = JSON.parse(raw);
+    try { enqueueEvent(ReplyTrackingLib.buildUntrackEvent(id, myEmail(), 'untracked')); }
+    catch (err) { return note(String((err && err.message) || err)); }
+    const copies = untrackedCopies_();
+    delete copies[id];                                                      // re-inserted last, so the oldest is the one dropped
+    copies[id] = Object.assign({}, entry, { pendingMarker: true });
+    Object.keys(copies).slice(0, Math.max(0, Object.keys(copies).length - UNTRACKED_COPIES_MAX)).forEach(k => { delete copies[k]; });
+    putBlob('untracked', copies);
+    addUntrackedId_(id);
+    addDeclined_([id]);
+    UP.deleteProperty('t_' + id);
+    UP.deleteProperty('ev_' + id);
+    // shortcut: home's `scanState.newReplies` may still count this conversation's unrated reply until the next check recounts; the conversation
+    // itself is gone from the registry, "My inquiries" and the review. Recount from the registry here if members notice.
+    untrackCleanup_(id);
+    const c = entry.campaignId ? campMap_() : null;
+    if (c && c[entry.campaignId] && (!c[entry.campaignId].threadId || c[entry.campaignId].threadId === id)) {   // the campaign counts as not sent again; the `join` row stays
+      delete c[entry.campaignId].sentAt; delete c[entry.campaignId].threadId;
+      putBlob('camp', c);
+    }
+    return onBackToHomeAfter_(t('untrack.done'));
+  } catch (err) { return pushTo(buildErrorCard(err)); }
+}
+/** popToRoot and a rebuilt home card (popToRoot alone shows Gmail's cached copy), with a notification when `text` is given. */
+function onBackToHomeAfter_(text) {
+  const b = CardService.newActionResponseBuilder().setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage()));
+  if (text) b.setNotification(CardService.newNotification().setText(ui(text)));
+  return b.build();
 }
 function onResolveThread(e) {
   try {
@@ -1929,8 +2176,251 @@ function onFollowupFor(e) {
   if (!entry) return note(t('compose.pickInquiry'));
   const session = { mode: 'followup', threadId, recipients: entry.recipients, ownStyle: !!myApiKey() && styleOn_() };
   saveComposeSession(session);
-  const d = styleDraft_(session, cfgLib_().getTemplateDraft({ mode: 'followup', recipients: entry.recipients, threadId: threadId }, mySenderName()));
+  const d = styleDraft_(session, followupDraft_(entry, threadId));
+  setOffered_(session, d);
   return pushTo(buildDraftCard(d.subject, d.body, d.note));
+}
+/** The follow-up text for a conversation, the same from every entry point: a campaign conversation gets the campaign's own follow-up text
+ *  when it has one, everything else (and a campaign without one) the group's follow-up template. */
+function followupDraft_(entry, threadId) {
+  const camp = entry.campaignId ? campaignById_(entry.campaignId) : null;
+  if (camp) {
+    const emails = ReplyTrackingLib.parseEmails(entry.recipients);
+    const targets = cfgLib_().getTargets().filter(x => emails.indexOf(String(x.email).toLowerCase()) !== -1);
+    const base = targets.length ? cfgLib_().campaignDraft(camp.id, targets, mySenderName(), 'followup') : null;
+    if (base) return base;
+  }
+  return cfgLib_().getTemplateDraft({ mode: 'followup', recipients: entry.recipients, threadId: threadId }, mySenderName());
+}
+
+// ======================= CAMPAIGNS (docs/features/CAMPAIGNS.md) =======================
+// The group serves coordinated inquiries in its settings (tabs Campaigns / CampaignMessages, in the saved `cfg` copy). The home card reads
+// that COPY only; stats come from the background checks (campRefresh_). Member state: blob `camp` = { <id>: { joinedAt, declined?, threadId?,
+// sentAt?, nudged? } } (WP5 adds nudges), blob `campStats` = { stats, at }. "Not for me" is local only and is never logged; a join is.
+/** The campaigns in the saved settings copy (all served ones), without any network call. */
+function campaignsSaved_() {
+  const cfg = getBlob('cfg', null);
+  if (!cfg || !cfg.tabs || !cfg.tabs.Campaigns) return [];
+  ReplyTrackingLib.useConfig(cfg);
+  return ReplyTrackingLib.getCampaigns();
+}
+function campIsActive_(c, nowMs) {
+  const a = Date.parse(c.starts_at), b = Date.parse(c.ends_at);
+  return c.status === 'active' && !(a > nowMs) && !(b <= nowMs);
+}
+function campaignsActive_() { const now = Date.now(); return campaignsSaved_().filter(c => campIsActive_(c, now)); }
+/** One campaign by id (any served status), through the settings loaded for this click; null when unknown or empty id. */
+function campaignById_(id) { return id ? (cfgLib_().getCampaigns().filter(c => c.id === id)[0] || null) : null; }
+function campMap_() { return getBlob('camp', {}); }
+/** new | joined | sent | declined, from the member's own entry for a campaign. */
+function campState_(entry) { return !entry ? 'new' : entry.declined ? 'declined' : entry.sentAt ? 'sent' : 'joined'; }
+/** The message audiences this member belongs to (section 6): joined = joined and not declined; joined_not_sent; sent = sentAt set. */
+function campAudiences_(entry) {
+  const s = campState_(entry);
+  return s === 'joined' ? ['joined', 'joined_not_sent'] : s === 'sent' ? ['joined', 'sent'] : [];
+}
+/** Home rows: the active campaigns that are not declined, each with its state and, once sent, the group's answered count (null = hidden or unknown). */
+function campRows_(campaigns, map, stats) {
+  return campaigns.map(c => ({ c: c, state: campState_(map[c.id]) }))
+    .filter(r => r.state !== 'declined')
+    .map(r => Object.assign(r, { answered: r.state === 'sent' && stats && stats[r.c.id] && !stats[r.c.id].hidden && stats[r.c.id].answered != null ? stats[r.c.id].answered : null }));
+}
+function campaignsSection_() {
+  const rows = campRows_(campaignsActive_(), campMap_(), (getBlob('campStats', null) || {}).stats);
+  if (!rows.length) return null;
+  const section = CardService.newCardSection().setHeader(ui(t('camp.header')));
+  const fwd = forwardIcon_();
+  rows.forEach(r => section.addWidget(row_({
+    icon: 'campaign', text: userText('<b>' + esc(r.c.title) + '</b>'),
+    bottom: ui(r.state === 'new' ? t('camp.join') : r.state === 'joined' ? t('camp.write') : r.answered !== null ? t('camp.sentRow', r.answered) : t('camp.sentRowHidden')),
+    fn: r.state === 'joined' ? 'onCampaignWrite' : 'onCampaign', params: { id: r.c.id }, endIcon: fwd
+  })));
+  return section;
+}
+function dayText_(iso) { return Date.parse(iso) ? Utilities.formatDate(new Date(iso), Session.getScriptTimeZone(), 'd.M.yyyy') : ''; }
+function buildCampaignCard_(c) {
+  const entry = campMap_()[c.id], state = campState_(entry);
+  const st = ((getBlob('campStats', null) || {}).stats || {})[c.id];
+  const builder = CardService.newCardBuilder();
+  builder.setHeader(headerUser_(c.title));
+  const section = CardService.newCardSection();
+  if (c.summary) section.addWidget(contentPara(nl2br(esc(c.summary))));
+  section.addWidget(row_({ icon: 'event', text: ui(t('camp.dates', dayText_(c.starts_at), dayText_(c.ends_at))) }));
+  if (st) section.addWidget(row_({ icon: 'groups', text: ui(st.hidden ? t('camp.statsHidden') : t('camp.stats', st.joined, st.sent, st.answered)) }));
+  builder.addSection(section);
+  if (state === 'new') footer_(builder, button(t('camp.joinWrite'), 'onCampaignJoin', { id: c.id }), button(t('camp.notForMe'), 'onCampaignDecline', { id: c.id }));
+  else if (state === 'joined') footer_(builder, button(t('camp.write'), 'onCampaignWrite', { id: c.id }));
+  return builder.build();
+}
+function onCampaign(e) {
+  const c = campaignById_(e.parameters.id);
+  return c ? pushTo(buildCampaignCard_(c)) : note(t('camp.gone'));
+}
+/** The new-inquiry card filled with the campaign's recipients and topic (its text is made when the member presses Next). */
+function campaignInquiryCard_(c) {
+  return buildNewInquiryCard_({ campaignId: c.id, targets: c.targets, topic: c.topic, ownStyle: !!myApiKey() && styleOn_() });
+}
+function onCampaignJoin(e) {
+  const c = campaignById_(e.parameters.id);
+  if (!c || c.status !== 'active') return note(t('camp.gone'));
+  const map = campMap_();
+  if (!map[c.id]) {
+    try { enqueueEvent(ReplyTrackingLib.buildJoinEvent(myEmail(), c.id)); } catch (err) { return note(String(err.message || err)); }
+    map[c.id] = { joinedAt: new Date().toISOString() };
+    putBlob('camp', map);
+  }
+  return pushTo(campaignInquiryCard_(c));
+}
+function onCampaignWrite(e) {
+  const c = campaignById_(e.parameters.id);
+  return c ? pushTo(campaignInquiryCard_(c)) : note(t('camp.gone'));
+}
+function onCampaignDecline(e) {
+  const map = campMap_();
+  if (!map[e.parameters.id]) { map[e.parameters.id] = { declined: true, at: new Date().toISOString() }; putBlob('camp', map); }
+  return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(ui(t('camp.declined'))))
+    .setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage())).build();
+}
+/** The member's first sent message of a campaign: remembers it so the home row says "sent". */
+function campMarkSent_(campaignId, threadId) {
+  const map = campMap_();
+  const en = map[campaignId] || (map[campaignId] = { joinedAt: new Date().toISOString() });
+  if (en.sentAt) return;
+  en.sentAt = new Date().toISOString(); en.threadId = threadId;
+  putBlob('camp', map);
+}
+/** Background checks only: refreshes the group totals and forgets state of campaigns no longer served (after 45 days, in case a copy is stale). */
+function campRefresh_() {
+  const all = campaignsSaved_();
+  const map = campMap_(), ids = all.map(c => c.id);
+  let changed = false;
+  Object.keys(map).forEach(id => {
+    const at = Date.parse(map[id].sentAt || map[id].joinedAt || map[id].at);
+    if (ids.indexOf(id) === -1 && (!at || Date.now() - at > 45 * 86400000)) { delete map[id]; changed = true; }
+  });
+  if (changed) putBlob('camp', map);
+  // Also after a campaign ends while one of its messages still waits for this member: the final message (send_at = ends_at) is filled
+  // from these totals, so they must be fresh at the check that delivers it.
+  const waiting = () => {
+    const msgs = ReplyTrackingLib.getCampaignMessages(), nowMs = Date.now();
+    return campMessagesDue_(msgs, map, getBlob('campMsgSeen', []), nowMs).length || campMessagesDue_(msgs, map, getBlob('campMsgShown', []), nowMs).length;
+  };
+  if (!campaignsActive_().length && !waiting()) return false;
+  const r = ReplyTrackingLib.postCampaignStats(identityToken(), CODE_VERSION);
+  if (r && r.ok && r.stats) { putBlob('campStats', { stats: r.stats, at: r.at || new Date().toISOString() }); return true; }
+  return false;
+}
+// ---- WP5: nudges, group messages, follow-up row (sections 2 and 6 of the spec) ----
+// Emails go to the member themself from the background checks (maybeSendCampaignMail_, called by lightCheckTrigger and dailyScanTrigger:
+// no trigger of its own), at most ONE campaign email per CAMP_MAIL_GAP_MS (`campMailAt`). Delivered messages: `campMsgSeen` (emailed, or
+// passed over while emails are off) and `campMsgShown` (shown on home once); both capped at CAMP_SEEN_MAX.
+const CAMP_MAIL_GAP_MS = 20 * 3600000;   // the daily check comes every 22-24 h, so "one a day" is a 20-hour gap
+const CAMP_ENDING_DAYS = 2;
+const CAMP_SEEN_MAX = 200;
+/** Pure. 'ending' | 'after' | null: which nudge a joined, not-yet-sent member is due for in this campaign (each once per campaign). */
+function campNudgeDue_(entry, c, nowMs) {
+  if (campState_(entry) !== 'joined' || !campIsActive_(c, nowMs)) return null;
+  const n = entry.nudged || {}, joined = Date.parse(entry.joinedAt), end = Date.parse(c.ends_at);
+  if (!n.ending && joined && nowMs - joined >= 86400000 && end - nowMs <= CAMP_ENDING_DAYS * 86400000) return 'ending';   // not on the day of joining
+  if (!n.after && joined && nowMs - joined >= (Number(c.nudge_after_days) || 3) * 86400000) return 'after';
+  return null;
+}
+/** Pure. Served messages due for this member: sent, not in `done`, for an audience the member is in (campAudiences_). Oldest first. */
+function campMessagesDue_(msgs, map, done, nowMs) {
+  return msgs.filter(m => done.indexOf(m.id) === -1 && Date.parse(m.send_at) <= nowMs && campAudiences_(map[m.campaignId]).indexOf(m.audience) !== -1)
+    .sort((a, b) => Date.parse(a.send_at) - Date.parse(b.send_at));
+}
+/** Pure. What the next background check does: { send: {type:'message', msg} | {type:'nudge', kind, c} | null, markSeen: [message ids] }.
+ *  Emails off: nothing is sent and due messages are passed over (so they do not all arrive when emails are turned on again).
+ *  A message goes before a nudge, an 'ending' nudge before an 'after' one. */
+function campMailPlan_(o) {
+  const due = campMessagesDue_(o.msgs, o.map, o.seen, o.nowMs);
+  if (o.off) return { send: null, markSeen: due.map(m => m.id) };
+  const last = Date.parse(o.lastMailIso);
+  if (last && o.nowMs - last < CAMP_MAIL_GAP_MS) return { send: null, markSeen: [] };
+  if (due.length) return { send: { type: 'message', msg: due[0] }, markSeen: [] };
+  const nudges = o.camps.map(c => ({ c: c, kind: campNudgeDue_(o.map[c.id], c, o.nowMs) })).filter(x => x.kind);
+  const pick = nudges.filter(x => x.kind === 'ending')[0] || nudges[0];
+  return { send: pick ? { type: 'nudge', kind: pick.kind, c: pick.c } : null, markSeen: [] };
+}
+function campCap_(list) { return list.slice(-CAMP_SEEN_MAX); }
+/** A message as the member sees it (the final message's numbers come from the saved group totals; hidden ones are left out). */
+/** A message with {{joined}}/{{sent}}/{{answered}} waits until the saved totals are newer than its send time (one day at most, then it
+ *  goes out with what there is: campaignMessageBody leaves out lines whose numbers are unknown). Messages without numbers are always ready. */
+function campMsgReady_(m, statsAt, nowMs) {
+  if (!/{{(joined|sent|answered)}}/.test(String(m.body || ''))) return true;
+  const sent = Date.parse(m.send_at);
+  return !(sent > 0) || Date.parse(statsAt) >= sent || nowMs - sent > 86400000;
+}
+function campReadyMessages_() {
+  const at = (getBlob('campStats', null) || {}).at, nowMs = Date.now();
+  return ReplyTrackingLib.getCampaignMessages().filter(m => campMsgReady_(m, at, nowMs));
+}
+function campMsgText_(m) {
+  const stats = (getBlob('campStats', null) || {}).stats || {};
+  return ReplyTrackingLib.campaignMessageBody(m, stats[m.campaignId]);
+}
+function campTitle_(id, fallback) { const c = campaignsSaved_().filter(x => x.id === id)[0]; return c ? c.title : fallback || ''; }
+/** Background checks only: sends at most one campaign email (a group message, else a nudge). Returns true when one was sent. */
+function maybeSendCampaignMail_() {
+  const camps = campaignsSaved_();   // also loads the saved settings, so the messages tab can be read below
+  if (!camps.length) return false;
+  const msgs = campReadyMessages_(), map = campMap_();
+  let seen = getBlob('campMsgSeen', []);
+  const plan = campMailPlan_({ nowMs: Date.now(), map, camps, msgs, seen, lastMailIso: UP.getProperty('campMailAt'), off: !!UP.getProperty('campMailOff') });
+  if (plan.markSeen.length) { seen = campCap_(seen.concat(plan.markSeen)); putBlob('campMsgSeen', seen); }
+  const s = plan.send;
+  if (!s) return false;
+  const nowIso = new Date().toISOString();
+  if (s.type === 'message') {
+    const text = campMsgText_(s.msg), title = campTitle_(s.msg.campaignId);
+    if (text) sendOwnMail_(t('campmail.msgSubject', title), [t('campmail.msgFrom', title), '', text, '', t('campmail.open'), GMAIL_URL, '', t('campmail.footer')].join('\n'));
+    putBlob('campMsgSeen', campCap_(seen.concat([s.msg.id])));   // an empty text (only hidden numbers) is passed over, not sent
+    if (!text) return false;
+  } else {
+    const c = s.c;
+    const line = s.kind === 'ending' ? t('campmail.nudgeEnding', c.title, dayText_(c.ends_at)) : t('campmail.nudgeAfter', c.title);
+    sendOwnMail_(t('campmail.nudgeSubject', c.title), [line, '', t('campmail.how'), GMAIL_URL, '', t('campmail.footer')].join('\n'));
+    const m2 = campMap_(), en = m2[c.id];
+    en.nudged = Object.assign(en.nudged || {}, s.kind === 'ending' ? { ending: nowIso, after: (en.nudged || {}).after || nowIso } : { after: nowIso });   // a short campaign gets one email, not two
+    putBlob('camp', m2);
+  }
+  UP.setProperty('campMailAt', nowIso);
+  return true;
+}
+/** Home banner: group messages not shown yet (each once). Showing marks them; the email is tracked separately (`campMsgSeen`). */
+function campBannerSection_() {
+  if (!campaignsSaved_().length) return null;
+  const shown = getBlob('campMsgShown', []);
+  const items = campMessagesDue_(campReadyMessages_(), campMap_(), shown, Date.now())
+    .slice(0, 5).map(m => ({ m: m, text: campMsgText_(m) }));
+  if (!items.length) return null;
+  putBlob('campMsgShown', campCap_(shown.concat(items.map(i => i.m.id))));
+  const withText = items.filter(i => i.text);
+  if (!withText.length) return null;
+  const section = CardService.newCardSection().setHeader(ui(t('camp.msgHeader')));
+  withText.forEach(i => section.addWidget(contentPara('<b>' + esc(campTitle_(i.m.campaignId)) + '</b><br>' + nl2br(esc(i.text)))));
+  return section;
+}
+/** Pure. Open campaign conversations whose last message is the member's and `threshold` days old: [{threadId, campaignId, days}], longest first. */
+function campSilent_(map, states, nowMs, threshold) {
+  return Object.keys(map).filter(id => map[id].campaignId && !map[id].closed && states[id] && states[id].lastMine && Date.parse(states[id].last))
+    .map(id => ({ threadId: id, campaignId: map[id].campaignId, days: Math.floor((nowMs - Date.parse(states[id].last)) / 86400000) }))
+    .filter(x => x.days >= threshold).sort((a, b) => b.days - a.days);
+}
+/** "Needs you" follow-up rows from the cached inquiry states (no Gmail reads, no network): at most 3. */
+function campFollowRows_() {
+  const map = getThreadMap();
+  if (!Object.keys(map).some(id => map[id].campaignId)) return [];
+  const states = (getBlob('inqState', null) || {}).states || {};
+  return campSilent_(map, states, Date.now(), ReplyTrackingLib.getSilenceThresholdDays()).slice(0, 3)
+    .map(x => Object.assign(x, { title: campTitle_(x.campaignId, map[x.threadId].subject) }));
+}
+/** What the draft card now offers: its hash and who wrote it (Gemini or the template/campaign text), for `textOrigin` when it is sent. */
+function setOffered_(session, d) {
+  session.offeredHash = ReplyTrackingLib.hashOffered(d.body);
+  session.offeredBy = d.styled ? 'gemini' : 'template';
+  saveComposeSession(session);
 }
 
 // ======================= BESIDE AN OPEN EMAIL (contextual trigger) =======================
@@ -1948,17 +2438,21 @@ function onGmailMessage(e) {
     if (!threadId) return onHomepage();
     if (getThreadMap()[threadId]) return buildThreadCard(threadId);
     const info = cfgLib_().getConversationInfo(threadId);
+    // Untracked or declined conversations are checked BEFORE the IMA test: the way back is to open the email (UNTRACK.md section 6).
+    if (info && untrackedIds_().indexOf(threadId) !== -1) return buildTrackCard_(threadId, info, 'untracked');
+    if (info && declinedIds_().indexOf(threadId) !== -1) return buildTrackCard_(threadId, info, true);
     if (info && info.isUnion) return buildTrackCard_(threadId, info);
     return onHomepage();
   } catch (err) { return buildErrorCard(err); }
 }
+/** `declinedNote`: falsy = a new conversation; true = the member said "not an inquiry"; 'untracked' = the member stopped tracking it. The last two have no "Not an inquiry" button. */
 function buildTrackCard_(threadId, info, declinedNote) {
   const builder = CardService.newCardBuilder();
-  builder.setHeader(header(t('ctx.notTracked'), userText(info.subject || t('lbl.noSubject'))));
+  builder.setHeader(header(t(declinedNote === 'untracked' ? 'ctx.untrackedTitle' : 'ctx.notTracked'), userText(info.subject || t('lbl.noSubject'))));
   const s = CardService.newCardSection();
   s.addWidget(row_({ icon: 'mail', top: ui(t('ctx.convWith', fmtDate(info.first))), text: ui(t('ctx.ask')) }));
-  s.addWidget(para('<i>' + t(declinedNote ? 'ctx.declined' : 'ctx.explain') + '</i>'));
-  s.addWidget(topicDropdown_('topic'));
+  s.addWidget(para('<i>' + t(declinedNote === 'untracked' ? 'ctx.untrackedNote' : declinedNote ? 'ctx.declined' : 'ctx.explain') + '</i>'));
+  s.addWidget(topicDropdown_('topic', declinedNote === 'untracked' ? (untrackedCopies_()[threadId] || {}).topic : null));   // re-track keeps the earlier topic (saved copy only; older ones were trimmed)
   builder.addSection(s);
   footer_(builder, button(t('ctx.track'), 'onCtxTrack', { threadId: threadId }), declinedNote ? null : button(t('ctx.notInquiry'), 'onCtxDecline', { threadId: threadId }));
   return builder.build();
@@ -1968,12 +2462,11 @@ function onCtxTrack(e) {
     const id = e.parameters.threadId;
     const topic = formValue(e, 'topic');
     if (!topic) return note(t('topic.pick'));
-    const wasDeclined = declinedIds_().indexOf(id) !== -1;
-    saveThread(id, cfgLib_().buildThreadRegistration(id, topic));
-    putBlob('declined', declinedIds_().filter(x => x !== id));
+    const wasDeclined = declinedIds_().indexOf(id) !== -1, wasUntracked = untrackedIds_().indexOf(id) !== -1;
+    if (!trackThread_(id, topic)) return note(t('untrack.offline'));   // untracked, and its earlier entry could not be fetched: nothing changed
     const st = getScanState();                         // it was one of home's "new conversations" (unless it had been declined)
     if (st && st.newThreads && !wasDeclined) { st.newThreads--; UP.setProperty('scanState', JSON.stringify(st)); }
-    return noteAndUpdate(t('ctx.tracked'), buildThreadCard(id));
+    return noteAndUpdate(t(wasUntracked ? 'ctx.retracked' : 'ctx.tracked'), buildThreadCard(id));
   } catch (err) { return pushTo(buildErrorCard(err)); }
 }
 function onCtxDecline(e) {
@@ -2023,7 +2516,7 @@ function styleDraft_(session, draft) {
     const warn = refineWarningText_(r);
     return {
       subject: session.mode === 'new' ? (r.subject || draft.subject) : draft.subject,
-      body: r.body || draft.body,
+      body: r.body || draft.body, styled: true,
       note: t('style.done', r.styleUsed) + (warn ? ' ' + t('compose.checkRewrite') + warn : '')
     };
   } catch (err) {
@@ -2059,14 +2552,20 @@ function buildNewInquiryCard_(state) {
   const builder = CardService.newCardBuilder();
   builder.setHeader(header(t('compose.newTitle')));
   const section = CardService.newCardSection();
-  recipientsField_(picked).forEach(w => section.addWidget(w));
+  const camp = campaignById_(st.campaignId);   // a campaign replaces the template list; recipients and topic stay editable
+  const cp = camp ? { campaignId: camp.id } : null;
+  if (camp) section.addWidget(row_({ icon: 'campaign', top: ui(t('camp.forCampaign')), text: userText(esc(camp.title)) }));
+  recipientsField_(picked, cp).forEach(w => section.addWidget(w));
   section.addWidget(topicDropdown_('topic', st.topic));
-  const tpl = templateDropdown_(st.template);
-  section.addWidget(tpl.widget.setOnChangeAction(CardService.newAction().setFunctionName('onTemplatePick')));
+  let tpl = null;
+  if (!camp) {
+    tpl = templateDropdown_(st.template);
+    section.addWidget(tpl.widget.setOnChangeAction(CardService.newAction().setFunctionName('onTemplatePick')));
+  }
   addStyleToggle_(section, state ? !!st.ownStyle : undefined);
   builder.addSection(section);
-  builder.addSection(templatePreview_(tpl.selected));
-  footer_(builder, button(t('btn.next'), 'onComposeNewNext'));
+  if (!camp) builder.addSection(templatePreview_(tpl.selected));
+  footer_(builder, button(t('btn.next'), 'onComposeNewNext', cp || undefined));
   return builder.build();
 }
 /**
@@ -2079,7 +2578,7 @@ function buildNewInquiryCard_(state) {
  */
 const RECIPIENT_CHECKBOX_MAX = 6;
 const PERSON_ICON = 'https://fonts.gstatic.com/s/i/short-term/release/materialsymbolsoutlined/person/default/24px.svg';
-function recipientsField_(picked) {
+function recipientsField_(picked, params) {
   const targets = cfgLib_().getTargets();
   const label = tg => ReplyTrackingLib.honorificName(tg) + (tg.position ? ' — ' + tg.position : '');
   const isPicked = tg => picked.indexOf(String(tg.email).toLowerCase()) !== -1;
@@ -2098,7 +2597,7 @@ function recipientsField_(picked) {
   // included), and picking one fires its onChange; onRecipientSearch adds that person as a chip and rebuilds the card.
   const search = CardService.newTextInput().setFieldName('targetSearch').setTitle(ui(t('compose.recipientSearch')))
     .setSuggestions(CardService.newSuggestions().addSuggestions(sorted.map(label)))
-    .setOnChangeAction(CardService.newAction().setFunctionName('onRecipientSearch'));
+    .setOnChangeAction(params ? CardService.newAction().setFunctionName('onRecipientSearch').setParameters(params) : CardService.newAction().setFunctionName('onRecipientSearch'));
   const ms = CardService.newSelectionInput().setType(CardService.SelectionInputType.MULTI_SELECT).setFieldName('targets').setTitle(ui(t('compose.recipients')));
   sorted.forEach(tg => ms.addMultiSelectItem(label(tg), tg.email, isPicked(tg), PERSON_ICON, tg.email));
   return [search, ms, para('<i>' + t('compose.recipientsHint') + '</i>')];
@@ -2107,7 +2606,7 @@ function recipientsField_(picked) {
 function newInquiryState_(e) {
   return {
     targets: formValues(e, 'targets').map(x => x.toLowerCase()), topic: formValue(e, 'topic'), template: formValue(e, 'template'),
-    ownStyle: formValue(e, 'ownStyle') === '1'
+    ownStyle: formValue(e, 'ownStyle') === '1', campaignId: String((e.parameters || {}).campaignId || '')
   };
 }
 /** A suggestion picked in the recipient search: that person joins the chips (matched by the exact suggestion text), card rebuilt. */
@@ -2145,13 +2644,21 @@ function onComposeNewNext(e) {
   const tplValue = formValue(e, 'template');
   const blank = tplValue === TEMPLATE_BLANK;
   const tplName = blank || tplValue === '' ? '' : tplValue.replace(/^t:/, '');
+  const camp = campaignById_(String((e.parameters || {}).campaignId || ''));   // null for a group template
   const session = { mode: 'new', targets, topic, ownStyle: readStyleToggle_(e), template: blank ? null : tplName };
+  if (camp) { session.campaignId = camp.id; session.campaignTitle = camp.title; }
   saveComposeSession(session);
-  if (blank) {   // nothing to rewrite: a greeting and a sign-off, and the member writes the rest
+  if (blank && !camp) {   // nothing to rewrite: a greeting and a sign-off, and the member writes the rest
     const body = t('compose.blankGreeting', ReplyTrackingLib.buildSalutation(targets)) + '\n\n\n\n' + t('compose.blankSignoff') + '\n' + mySenderName();
     return pushTo(buildDraftCard('', body, ''));
   }
-  const d = styleDraft_(session, cfgLib_().getTemplateDraft({ mode: 'new', targets, templateName: tplName }, mySenderName()));
+  let base;
+  if (camp) {
+    base = cfgLib_().campaignDraft(camp.id, targets, mySenderName(), 'body');
+    if (!base) return note(t('camp.noText'));
+  } else base = cfgLib_().getTemplateDraft({ mode: 'new', targets, templateName: tplName }, mySenderName());
+  const d = styleDraft_(session, base);
+  setOffered_(session, d);
   return pushTo(buildDraftCard(d.subject, d.body, d.note));
 }
 // ---- the group's templates (Templates tab: stage | subject | body | name) ----
@@ -2200,7 +2707,8 @@ function onComposeFollowupNext(e) {
   if (!entry) return note(t('compose.pickInquiry'));
   const session = { mode: 'followup', threadId, recipients: entry.recipients, ownStyle: readStyleToggle_(e) };
   saveComposeSession(session);
-  const d = styleDraft_(session, cfgLib_().getTemplateDraft({ mode: 'followup', recipients: entry.recipients, threadId: threadId }, mySenderName()));
+  const d = styleDraft_(session, followupDraft_(entry, threadId));
+  setOffered_(session, d);
   return pushTo(buildDraftCard(d.subject, d.body, d.note));
 }
 
@@ -2212,7 +2720,9 @@ function buildDraftCard(subject, body, statusNote) {
   builder.setHeader(header(s.mode === 'new' ? t('compose.new') : t('compose.draftFollow'), followSubject ? userText(followSubject) : ''));
   const section = CardService.newCardSection();
   if (statusNote) section.addWidget(para(esc(statusNote)));
-  if (s.mode === 'new') {   // which of the group's templates this started from (or none), so a member who picked wrong can go back
+  if (s.mode === 'new' && s.campaignId) {
+    section.addWidget(row_({ icon: 'campaign', top: ui(t('camp.forCampaign')), text: userText(esc(s.campaignTitle || '')) }));
+  } else if (s.mode === 'new') {   // which of the group's templates this started from (or none), so a member who picked wrong can go back
     const tplLabel = s.template === null || s.template === undefined ? ui(t('compose.noTemplate')) : s.template ? userText(esc(s.template)) : ui(t('compose.templateDefault'));
     section.addWidget(row_({ icon: 'description', top: ui(t('compose.fromTemplate')), text: tplLabel }));
   }
@@ -2249,7 +2759,8 @@ function onOpenInGmail(e) {
   const opts = /[א-ת]/.test(body) ? { htmlBody: rtlHtml_(body) } : {};
   const draft = GmailApp.createDraft(to, subject, body, opts);
   const pend = getBlob('pendDrafts', []);
-  pend.push({ draftId: draft.getId(), msgId: draft.getMessage().getId(), threadId: draft.getMessage().getThread().getId(), topic: s.topic || '', subject: subject, at: new Date().toISOString() });
+  pend.push({ draftId: draft.getId(), msgId: draft.getMessage().getId(), threadId: draft.getMessage().getThread().getId(), topic: s.topic || '', subject: subject, at: new Date().toISOString(),
+    campaignId: s.campaignId || '', offeredHash: s.offeredHash || '', offeredBy: s.offeredBy || '' });
   putBlob('pendDrafts', pend.slice(-20));
   return CardService.newComposeActionResponseBuilder().setGmailDraft(draft).build();
 }
@@ -2288,10 +2799,21 @@ function settleDrafts_() {
     if (!m) return;                                            // discarded
     try {
       const threadId = m.getThread().getId();
-      const entry = getThreadMap()[threadId] || cfgLib_().buildThreadRegistration(threadId, p.topic);
+      let entry = getThreadMap()[threadId];
+      if (!entry) {                                            // a new conversation: tracked through the one registration helper
+        const fresh = cfgLib_().buildThreadRegistration(threadId, p.topic);
+        if (p.campaignId) fresh.campaignId = p.campaignId;
+        entry = trackThread_(threadId, p.topic, fresh);
+        if (!entry) { keep.push(p); return; }                  // untracked and the group log is unreachable: nothing changed, tried again next time
+      }
+      if (p.campaignId) entry.campaignId = p.campaignId;
       if (!isLogged(entry, m.getId())) {
-        enqueueEvent(ReplyTrackingLib.buildSentEvent(m.getId(), myEmail(), entry, threadId));
+        // How the sent text relates to the offered one: read from the sent message itself; '' when it cannot be read.
+        let origin = '';
+        try { origin = ReplyTrackingLib.textOriginOf(p.offeredHash, p.offeredBy, ReplyTrackingLib.stripQuoted(m.getPlainBody())); } catch (err) { origin = ''; }
+        enqueueEvent(ReplyTrackingLib.buildSentEvent(m.getId(), myEmail(), entry, threadId, p.campaignId || '', origin));
         markLogged(entry, m.getId());
+        if (p.campaignId) campMarkSent_(p.campaignId, threadId);
       }
       saveThread(threadId, entry);
       tracked++;
@@ -2327,6 +2849,7 @@ function onRefineDraft(e) {
     const draft = ReplyTrackingLib.refineWithGemini(Object.assign({}, s, { subject, body, instr: formValue(e, 'instr'), styleMsgIds: styleIds }), apiKey);
     const warn = refineWarningText_(draft) ? t('compose.checkRewrite') + refineWarningText_(draft) : '';
     const styleNote = s.ownStyle ? (draft.styleUsed ? t('style.rewritten', draft.styleUsed) + ' ' : t('style.plainFallback') + ' ') : '';
+    s.offeredHash = ReplyTrackingLib.hashOffered(draft.body); s.offeredBy = 'gemini'; saveComposeSession(s);   // Gemini wrote what the card now offers
     return updateTo(buildDraftCard(s.mode === 'new' ? draft.subject : subject, draft.body, (styleNote + warn).trim()));
   } catch (err) {
     return updateTo(buildDraftCard(subject, body, ReplyTrackingLib.getAiStatus() && ReplyTrackingLib.getAiStatus().code === 'daily_limit' ? t('compose.aiDaily') : t('compose.aiError')));
@@ -2369,6 +2892,7 @@ function onBackToDraft() {
 function onSendFinal() {
   const lock = LockService.getUserLock();
   if (!lock.tryLock(3000)) return note(t('compose.sendBusy'));
+  let sentStatus;
   try {
     UP.refresh();   // a double-click's first execution may have set `sending` since this one read the properties
     const s = loadComposeSession();
@@ -2401,11 +2925,15 @@ function onSendFinal() {
         let entry;
         if (s.mode === 'new') {
           entry = cfgLib_().buildThreadRegistration(result.threadId, s.topic);
-          saveThread(result.threadId, entry);
+          if (s.campaignId) entry.campaignId = s.campaignId;
+          entry = trackThread_(result.threadId, s.topic, entry);   // a brand-new thread is never untracked: this saves it (the one registration helper)
+          if (!entry) throw new Error('not tracked');             // unreachable for a new thread; the catch below says "sent, but not logged"
         } else {
           entry = followEntry;
         }
-        enqueueEvent(ReplyTrackingLib.buildSentEvent(result.msgId, myEmail(), entry, result.threadId));
+        enqueueEvent(ReplyTrackingLib.buildSentEvent(result.msgId, myEmail(), entry, result.threadId, s.mode === 'new' ? s.campaignId || '' : undefined,
+          ReplyTrackingLib.textOriginOf(s.offeredHash, s.offeredBy, s.body)));
+        if (s.mode === 'new' && s.campaignId) campMarkSent_(s.campaignId, result.threadId);
         markLogged(entry, result.msgId);
         saveThread(result.threadId, entry);
         if (!result.recipientsOk) status = t('send.checkRecipients');
@@ -2414,13 +2942,15 @@ function onSendFinal() {
     } catch (logErr) {
       status = t('send.logFailed');
     }
-    return CardService.newActionResponseBuilder()
-      .setNotification(CardService.newNotification().setText(ui(status)))
-      .setNavigation(CardService.newNavigation().popToRoot())
-      .build();
+    sentStatus = status;
   } finally {
     lock.releaseLock();
   }
+  // Home rebuilt after the lock is released: popToRoot alone showed Gmail's cached copy (the campaign row still said "Join"; TEST, 12 Dec 2026).
+  return CardService.newActionResponseBuilder()
+    .setNotification(CardService.newNotification().setText(ui(sentStatus)))
+    .setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage()))
+    .build();
 }
 
 // ======================= RESTORE HISTORY (after a reinstall) =======================
@@ -2453,16 +2983,24 @@ function restoreHistory_() {
     const map = getThreadMap();
     const props = {};
     let added = 0, updated = 0, gone = 0, messages = 0;
+    const untrackedNow = [], localUntracked = untrackedIds_(), campSent = [];
     (r.threads || []).forEach(t => {
+      if (localUntracked.indexOf(t.threadId) !== -1) return;       // untracked here: newer than the log, whose marker may still be waiting to upload
       const have = map[t.threadId];
+      if (t.untracked) {                                           // the latest marker in the log says "not an inquiry" (gateway restore, UNTRACK.md section 4)
+        if (!have) untrackedNow.push(t.threadId);                  // a local entry (e.g. re-tracked while its marker still waits to upload) is left alone
+        return;
+      }
       if (have) {                                                  // keep what is here, add what only the log knows
         const done = (have.done || []).slice();
         (t.done || []).forEach(id => { if (done.indexOf(id) === -1) done.push(id); });
         const closed = !!have.closed || !!t.closed;
         const tags = Object.assign({}, t.tags || {}, have.tags || {});
-        if (done.length !== (have.done || []).length || closed !== !!have.closed || Object.keys(tags).length !== Object.keys(have.tags || {}).length) {
-          have.done = done; have.closed = closed; have.tags = tags; props['t_' + t.threadId] = JSON.stringify(have); updated++;
+        const camp = have.campaignId || t.campaignId || '';
+        if (done.length !== (have.done || []).length || closed !== !!have.closed || Object.keys(tags).length !== Object.keys(have.tags || {}).length || camp !== (have.campaignId || '')) {
+          have.done = done; have.closed = closed; have.tags = tags; if (camp) have.campaignId = camp; props['t_' + t.threadId] = JSON.stringify(have); updated++;
         }
+        if (camp) campSent.push({ id: camp, threadId: t.threadId, at: t.first });
         return;
       }
       let subject = '';
@@ -2473,14 +3011,39 @@ function restoreHistory_() {
       }
       const entry = { recipients: t.recipients || '', topic: t.topic || '', closed: !!t.closed, done: t.done || [], subject: subject, tags: t.tags || {} };
       if (t.silentSince) entry.silentSince = t.silentSince;      // gateway v4: an automatic silence keeps the thread open
+      if (t.campaignId) { entry.campaignId = t.campaignId; campSent.push({ id: t.campaignId, threadId: t.threadId, at: t.first }); }
       props['t_' + t.threadId] = JSON.stringify(entry);
       added++;
       messages += (t.done || []).length;
     });
     if (Object.keys(props).length) UP.setProperties(props);
+    if (untrackedNow.length) {                                     // not registered, never offered again; tracking one again fetches its entry from the log
+      const ids = untrackedIds_();
+      untrackedNow.forEach(id => { if (ids.indexOf(id) === -1) ids.push(id); });
+      putBlob('untrackedIds', ids.slice(-UNTRACKED_IDS_MAX));
+      addDeclined_(untrackedNow);
+    }
+    restoreCampaigns_(r.campaigns || [], campSent);
     UP.setProperty('restoreDone', new Date().toISOString());
     return { added: added, updated: updated, gone: gone, messages: messages, total: r.total || 0, truncated: !!r.truncated };
   }
+}
+/**
+ * Campaign state after a restore (blob `camp`): every joined campaign of the log (`join` rows) and every restored campaign conversation (sent:
+ * its first logged time, the earliest one per campaign). Merges into what is here and never removes; a "Not for me" is local only and
+ * stays lost after a reinstall (it was never logged).
+ */
+function restoreCampaigns_(joins, sent) {
+  if (!joins.length && !sent.length) return;
+  const map = campMap_();
+  let changed = false;
+  joins.forEach(j => { if (!map[j.campaignId]) { map[j.campaignId] = { joinedAt: j.joinedAt }; changed = true; } });
+  sent.slice().sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0)).forEach(x => {
+    const en = map[x.id] || (map[x.id] = { joinedAt: x.at });
+    if (en.declined || en.sentAt) return;
+    en.sentAt = x.at || new Date().toISOString(); en.threadId = x.threadId; changed = true;
+  });
+  if (changed) putBlob('camp', map);
 }
 function onDismissRestore() { UP.setProperty('restoreDone', new Date().toISOString()); return updateTo(onHomepage()); }
 function buildRestoreCard(x) {
@@ -2553,7 +3116,8 @@ function evQueueNew_() {
   const done = evDone_(), st = evStates_(), waiting = evQueued_().map(q => q.id), add = {};
   // shortcut: resumes at the message count of the last upload; an earlier message deleted from the thread shifts that by one and the
   // first new message is skipped. Store uploaded message ids instead if members delete mail from tracked conversations.
-  Object.keys(done).forEach(id => { if (waiting.indexOf(id) === -1 && evNewer_(id, done, st)) add['ev_' + id] = String(done[id].n); });
+  // An untracked conversation has no live registry entry and must not be uploaded again (its already uploaded files stay: UNTRACK.md U-D3).
+  Object.keys(done).forEach(id => { if (waiting.indexOf(id) === -1 && evNewer_(id, done, st) && UP.getProperty('t_' + id) !== null) add['ev_' + id] = String(done[id].n); });
   if (!Object.keys(add).length) return;
   if (!waiting.length) putBlob('evStats', EV_NO_STATS);
   UP.setProperties(add);
@@ -2710,6 +3274,7 @@ function runEvidence_(budgetMs, firstId) {
     const key = 'ev_' + item.id;
     if (Date.now() >= deadline) break;
     if (UP.getProperty(key) == null) continue;      // stopped meanwhile
+    if (UP.getProperty('t_' + item.id) === null) { UP.deleteProperty(key); continue; }   // untracked meanwhile: never uploaded from here on
     const startedAt = new Date().toISOString();
     let r;
     try { r = cfgLib_().uploadEvidenceThread(token, CODE_VERSION, item.id, item.next, deadline); }
@@ -2778,6 +3343,9 @@ function buildSettingsCard() {
   dc.addWidget(row_({ icon: 'radar', text: ui(t('set.dailyText', LIGHT_CHECK_HOURS)), bottom: lastCheckAt_(scan) ? ui(t('set.lastRun', whenText_(lastCheckAt_(scan)))) : '', button: button(t(scanOn ? 'btn.turnOff' : 'btn.turnOn'), 'onToggleDailyScan') }));
   const remindOn = !UP.getProperty('remindOff');
   dc.addWidget(row_({ icon: 'mail', text: ui(t('set.remindText')), bottom: ui(t(scanOn ? 'set.remindHint' : 'set.remindNeedsDaily')), button: button(t(remindOn ? 'btn.turnOff' : 'btn.turnOn'), 'onToggleReminder') }));
+  if (campaignsSaved_().length || UP.getProperty('campMailOff')) {
+    dc.addWidget(row_({ icon: 'campaign', text: ui(t('set.campMailText')), bottom: ui(t('set.campMailHint')), button: button(t(UP.getProperty('campMailOff') ? 'btn.turnOn' : 'btn.turnOff'), 'onToggleCampMail') }));
+  }
   builder.addSection(dc);
 
   if (evidenceOn_()) builder.addSection(evidenceSettingsSection_());   // only while the group switch is on
@@ -2975,6 +3543,16 @@ function onToggleReminder() {
   try {
     if (UP.getProperty('remindOff')) { UP.deleteProperty('remindOff'); msg = t('settings.remindTurnedOn'); }
     else { UP.setProperty('remindOff', '1'); UP.deleteProperty('needsSince'); msg = t('settings.remindTurnedOff'); }
+  } catch (err) { msg = t('settings.bgError', String(err.message || err)); }
+  return noteAndUpdate(msg, buildSettingsCard());
+}
+
+/** Campaign emails on/off (nudges and group messages); the rows on the home card stay either way. */
+function onToggleCampMail() {
+  let msg;
+  try {
+    if (UP.getProperty('campMailOff')) { UP.deleteProperty('campMailOff'); msg = t('settings.campMailTurnedOn'); }
+    else { UP.setProperty('campMailOff', '1'); msg = t('settings.campMailTurnedOff'); }
   } catch (err) { msg = t('settings.bgError', String(err.message || err)); }
   return noteAndUpdate(msg, buildSettingsCard());
 }

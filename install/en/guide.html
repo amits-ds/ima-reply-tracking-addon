@@ -47,10 +47,10 @@
   <p>Rate what the reply says, not how polite it is. The full definitions are one tap away on every reply (<b class="ui" data-key="reply.rubricHeader">Full definitions (the group's rubric)</b>).</p>
   <div class="table-wrap"><table>
     <tr><th>Rating</th><th>When</th></tr>
-    <tr><td><b class="ui" data-key="tag.helpful">Helpful</b></td><td class="ui" data-key="tagdef.helpful">A relevant, detailed answer that resolves your inquiry.</td></tr>
-    <tr><td><b class="ui" data-key="tag.unhelpful">Unhelpful</b></td><td class="ui" data-key="tagdef.unhelpful">A partial or general answer: it touches your question but does not resolve it.</td></tr>
+    <tr><td><b class="ui" data-key="tag.helpful">Helpful</b></td><td class="ui" data-key="tagdef.helpful">Deals directly with your question and gives real information, or a clear commitment to act or a timeline.</td></tr>
+    <tr><td><b class="ui" data-key="tag.unhelpful">Unhelpful</b></td><td class="ui" data-key="tagdef.unhelpful">Touches your topic but does not resolve it: little real information, or handling put off without a good explanation.</td></tr>
     <tr><td><b class="ui" data-key="tag.non-answer">Non-answer</b></td><td class="ui" data-key="tagdef.non-answer">Only confirms receipt, or refers you on without substance: "received", "forwarded for handling", an auto-reply.</td></tr>
-    <tr><td><b class="ui" data-key="tag.refusal">Refusal</b></td><td class="ui" data-key="tagdef.refusal">An explicit refusal to help (for example: it is not the union's role).</td></tr>
+    <tr><td><b class="ui" data-key="tag.refusal">Refusal</b></td><td class="ui" data-key="tagdef.refusal">An explicit refusal to handle your inquiry or give the service you asked for (for example: it is not the IMA's role).</td></tr>
   </table></div>
 
   <h2 id="honest">Honest reporting</h2>
@@ -69,6 +69,18 @@
   <p class="muted">Drafts you have not sent yet are listed on the home screen. You can also send without Gmail's editor with <b class="ui" data-key="compose.sendHere">Send from here</b>; the add-on asks you to confirm before anything is sent.</p>
   <p class="muted">Inquiries you write in Gmail without the add-on are found by the daily check and offered to you as new conversations.</p>
 
+  <h2 id="campaigns">Campaigns</h2>
+  <p>Sometimes the group runs a <b>campaign</b>: many members send the IMA a similar inquiry about the same issue, so that the answers can be compared. When one is active, the home screen shows a <b class="ui" data-key="camp.header">Campaigns</b> section with a row for it: a title, a short summary and the dates.</p>
+  <ol>
+    <li><b>Joining.</b> Open the campaign and press <b class="ui" data-key="camp.joinWrite">Join and write</b>. Joining is your choice and nothing is sent to the IMA by it. The add-on opens the new-inquiry card with the recipients, topic and text already filled in.</li>
+    <li><b>Not for me.</b> Press <b class="ui" data-key="camp.notForMe">Not for me</b> and the campaign disappears from your home screen. This stays on your computer only: <b>nothing is recorded</b>, not even that you saw it.</li>
+    <li><b>Writing the inquiry.</b> The text is an offer. You can (a) send it as it is, (b) change it by hand, on the draft card or later in Gmail, or (c) if you added a Gemini key, have Gemini rewrite it in your own style, the same way as for any template (<a href="#write">writing a new inquiry</a>). Everything stays editable until you send. If you joined and have not sent yet, the row reads <b class="ui" data-key="camp.write">Write the inquiry</b>.</li>
+    <li><b>After sending</b>, the row shows <b class="ui" data-key="camp.sentRowHidden">Sent</b>, and the replies are tracked and rated like any other inquiry.</li>
+  </ol>
+  <p><b>What is recorded:</b> that you joined (a join record), and that an inquiry you sent belongs to the campaign. For every inquiry written with the add-on, campaign or not, the log also keeps one word about the text: sent as offered, edited by you, rewritten by Gemini, or rewritten by Gemini and then edited. <b>The text of the inquiry is never recorded.</b> <a href="data.html#campaigns">More in "Your data"</a></p>
+  <p><b>Group totals.</b> The campaign shows how many members joined, how many inquiries were sent and how many were answered, for the whole group only (<b class="ui" data-key="camp.stats">In the group: 12 joined · 9 inquiries sent · 4 answered</b>). While the numbers are small they are hidden (<b class="ui" data-key="camp.statsHidden">Group totals appear once enough members take part.</b>), so that no one can tell what an individual did. The campaign managers see the same totals and never a list of members or addresses.</p>
+  <p><b>Reminders and messages.</b> If you joined and have not sent your inquiry, the add-on may email you a reminder a few days after you joined, and again shortly before the campaign ends (once each, and at most one campaign email a day). The group can also leave a message for members who joined; it appears on your home screen and may be emailed to you. These emails are sent by your own add-on from your own Gmail account to yourself: the group never has your address for this and sends nothing from its side. In Settings there is a switch, <b class="ui" data-key="set.campMailText">Campaign emails</b>; turning it off stops the emails, and the rows on your home screen stay. If a campaign inquiry has had no reply for 14 days, the home screen lists it under "Needs you" with a follow-up button.</p>
+
   <h2 id="followup">Following up</h2>
   <p>Open the inquiry (<b class="ui" data-key="home.allInquiries">All inquiries</b>, then the conversation) and press <b class="ui" data-key="thr.followUp">Send a follow-up</b>. The add-on prepares a reminder from the group's template in the same conversation, and sends only after you confirm with <b class="ui" data-key="compose.yesSend">Yes, send now</b>.</p>
 
@@ -77,6 +89,16 @@
 
   <h2 id="from-email">From an open email</h2>
   <p>When you open an email from the IMA, the add-on panel shows that conversation. If it is not tracked yet, it asks <b class="ui" data-key="ctx.ask">Is this one of your inquiries?</b> and you can press <b class="ui" data-key="ctx.track">Track this conversation</b>.</p>
+
+  <h2 id="untrack">Tracked by mistake</h2>
+  <p>If the add-on tracks a conversation that is not one of your inquiries, open it (<b class="ui" data-key="home.allInquiries">All inquiries</b>, then the conversation), unfold <b class="ui" data-key="thr.details">Details</b> and press <b class="ui" data-key="thr.untrack">Stop tracking</b>. The confirmation card explains what will happen, and only its <b class="ui" data-key="untrack.yes">Stop tracking</b> button does it (<b class="ui" data-key="untrack.back">Back</b> cancels).</p>
+  <ul>
+    <li>The conversation no longer counts in the group's results.</li>
+    <li>What was already recorded stays in the log, marked "not an inquiry". The record also notes that you stopped tracking, and analysts see how many conversations each member stopped tracking.</li>
+    <li>Nothing changes in your Gmail: the emails stay, and nothing is sent to the IMA.</li>
+    <li>If you already uploaded copies of this conversation's emails as evidence, they stay, and the add-on uploads no more.</li>
+  </ul>
+  <p>Changed your mind? Open an email from the conversation and press <b class="ui" data-key="ctx.track">Track this conversation</b>. Your earlier ratings come back.</p>
 
   <h2 id="settings">Settings</h2>
   <p>Open the menu (⋮) and choose <b class="ui" data-key="menu.settings">Settings</b>. There you can change the language, your name and your <b class="ui" data-key="set.about">About you</b> answers, turn the <b class="ui" data-key="set.daily">Daily check</b> and the <b class="ui" data-key="set.remindText">Weekly reminder email</b> on or off, and add a Gemini key (<a href="install.html#gemini">how</a>).</p>

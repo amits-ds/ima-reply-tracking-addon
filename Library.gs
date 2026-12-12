@@ -1,5 +1,5 @@
 /**
- * IMA REPLY TRACKING — Shared Library (v1)
+ * IMA REPLY TRACKING — Shared Library (version: LIBRARY_VERSION below)
  * -----------------------------------------
  * This file lives in its OWN standalone Apps Script project, published as a
  * Library. Individual people's Gmail Add-on containers call into it — they
@@ -21,7 +21,7 @@
 const GATEWAY_URL = 'https://gateway-umq64hvc6a-zf.a.run.app/';
 // The event schema version this library stamps on every event (gcp/schemas/CHANGELOG.md). Raise it only AFTER the BigQuery
 // table and the gateway accept the new version (deploy order: table -> gateway -> add-on).
-const EVENT_SCHEMA_VERSION = 1;
+const EVENT_SCHEMA_VERSION = 2;   // 2 (Nov 2026, campaigns): + campaignId, textOrigin, kind join (docs/features/CAMPAIGNS.md section 3)
 // The fields of one log event. The gateway accepts exactly these (plus its own server columns).
 //   eventId      dedupe key: <sender>|<kind>:<gmail message id>
 //   rfcMessageId the email's own Message-ID header
@@ -31,13 +31,17 @@ const EVENT_SCHEMA_VERSION = 1;
 //   authEvidence (replies only) JSON with the message's DKIM-Signature header(s) and the headers they sign, copied verbatim
 //                from the raw email; lets the owner prove LATER, without the member, that the union's mail server sent it
 //                (see authEvidenceFromRaw). Filled in at upload time (attachAuthEvidence), not stored in the outbox.
+//   campaignId   (v2) the campaign a sent or join row belongs to
+//   textOrigin   (v2, sent rows) template | edited | gemini | gemini_edited: how the sent text relates to the offered text (never the text)
 const EVENT_FIELDS = ['sender', 'recipients', 'topic', 'kind', 'value', 'time', 'threadId', 'llmTag', 'llmRationale', 'finalTag',
-  'eventId', 'rfcMessageId', 'from', 'rawSha256', 'rubricHash', 'authEvidence'];
+  'eventId', 'rfcMessageId', 'from', 'rawSha256', 'rubricHash', 'authEvidence', 'campaignId', 'textOrigin'];
 const UNION_DOMAIN = 'ima.org.il';
 const SILENCE_THRESHOLD_DAYS = 14;   // days after the last message before an inquiry can be tagged ignored / resolved
 const TAGS = ['helpful', 'unhelpful', 'non-answer', 'refusal'];
+// kind 'untrack' (docs/features/UNTRACK.md): the latest marker per conversation decides. One line, no trailing comment: contract.test.js reads it.
+const UNTRACK_VALUES = ['untracked', 'tracked'];
 const AUTO_SCAN_LIMIT = 40;
-const LIBRARY_VERSION = '3'; // plain integer, numerically matching the Apps Script library deployment version you publish
+const LIBRARY_VERSION = '4'; // plain integer, numerically matching the Apps Script library deployment version you publish
 
 // Public GitHub repo: Code.gs, appsscript.json and the production build of this file (published since 25 Nov 2026 so members can
 // check it; install/WHY_TRUST_US.md). Publish the BUILD (build/production/lib), never this git copy's placeholders by hand.
@@ -1156,11 +1160,13 @@ function getTemplateDraft(payload, senderName) {
 
 /** Makes a complete event object: every field present, as a string, plus the event schema version. */
 function makeEvent(fields) {
-  const ev = {};
-  EVENT_FIELDS.forEach(k => { ev[k] = fields[k] !== undefined && fields[k] !== null ? String(fields[k]) : ''; });
   // Events queued by an older library have no schemaVersion; the gateway reads a missing one as 1. Stamped here (at upload time
   // too, since postEvents runs every event through makeEvent) rather than only when queued.
-  ev.schemaVersion = fields.schemaVersion !== undefined && fields.schemaVersion !== null && fields.schemaVersion !== '' ? Number(fields.schemaVersion) : EVENT_SCHEMA_VERSION;
+  const sv = fields.schemaVersion !== undefined && fields.schemaVersion !== null && fields.schemaVersion !== '' ? Number(fields.schemaVersion) : EVENT_SCHEMA_VERSION;
+  // A v1 event still waiting in the outbox keeps exactly the 16 v1 fields: the v1 contract rejects any other key (unknown_field:campaignId).
+  const ev = {};
+  (sv < 2 ? EVENT_FIELDS.slice(0, 16) : EVENT_FIELDS).forEach(k => { ev[k] = fields[k] !== undefined && fields[k] !== null ? String(fields[k]) : ''; });
+  ev.schemaVersion = sv;
   return ev;
 }
 
@@ -1227,6 +1233,67 @@ function fetchConfig(idToken, codeVersion, knownVersion) {
   return gatewayCall_({ action: 'config', codeVersion: String(codeVersion || ''), libVersion: LIBRARY_VERSION, knownVersion: knownVersion || '' }, idToken,
     'The group settings could not be refreshed right now; the last saved copy is used.');
 }
+
+// ======================= CAMPAIGNS (docs/features/CAMPAIGNS.md) =======================
+/** One tab as objects keyed by its header row; [] when the tab is missing or the settings are not loaded (never throws). */
+function tabObjects_(name) {
+  try {
+    const rows = sheetRows(name);
+    const head = (rows[0] || []).map(h => String(h).trim());
+    return rows.slice(1).filter(r => r && r[0]).map(r => { const o = {}; head.forEach((h, i) => { o[h] = r[i] === undefined || r[i] === null ? '' : String(r[i]); }); return o; });
+  } catch (e) { return []; }
+}
+/** The campaigns the gateway serves (active, paused, ended <= 30 days): `targets` is an array of lowercase emails, `nudge_after_days` a number. */
+function getCampaigns() {
+  return tabObjects_('Campaigns').map(c => Object.assign(c, {
+    targets: String(c.targets || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean),
+    nudge_after_days: Number(c.nudge_after_days) || 3
+  }));
+}
+/** The campaign messages the gateway serves: { id, campaignId, audience, kind, body, send_at }. */
+function getCampaignMessages() { return tabObjects_('CampaignMessages'); }
+/**
+ * The text of a delivered campaign message. Any message (manual or final) may hold {{joined}} {{sent}} {{answered}}: they are filled from the group
+ * totals `stat` ({joined,sent,answered,hidden}); a line that holds one is LEFT OUT when the totals are hidden or unknown (no numbers
+ * below the group's minimum are ever shown). A message without them is returned as written.
+ */
+function campaignMessageBody(msg, stat) {
+  const body = String(msg.body || '');
+  const ok = stat && !stat.hidden && stat.joined != null && stat.sent != null && stat.answered != null;
+  return body.split('\n').filter(l => ok || !/{{(joined|sent|answered)}}/.test(l)).join('\n')
+    .replace(/{{joined}}/g, () => ok ? stat.joined : '').replace(/{{sent}}/g, () => ok ? stat.sent : '').replace(/{{answered}}/g, () => ok ? stat.answered : '')
+    .replace(/\n{3,}/g, '\n\n').trim();
+}
+/** Group totals per campaign: { ok, stats:{<id>:{joined,sent,answered,hidden}}, at }. Background checks only. Throws on transport problems like fetchConfig. */
+function postCampaignStats(idToken, codeVersion) {
+  return gatewayCall_({ action: 'campaign_stats', codeVersion: String(codeVersion || ''), libVersion: LIBRARY_VERSION }, idToken,
+    'The campaign totals could not be refreshed right now; the last saved ones are shown.');
+}
+/**
+ * The text a campaign offers (section 2). `which` = 'body' | 'followup'. Returns { subject, body } or null (a follow-up with no text).
+ * named: {{name}} becomes the salutation of `targets` (multi_body for several recipients, body filled like a group template);
+ * general: greeting_text, a blank line, then the body; the recipients do not change it.
+ */
+function campaignText_(campaign, targets, sender, which) {
+  const followup = which === 'followup';
+  const raw = followup ? campaign.followup_body : (targets.length > 1 && campaign.multi_body && campaign.greeting !== 'general' ? campaign.multi_body : campaign.body);
+  if (!String(raw || '').trim()) return null;
+  const general = campaign.greeting === 'general';
+  const name = general ? '' : buildSalutation(targets);
+  const body = fillTemplate(raw, name, sender);
+  return { subject: fillTemplate(campaign.subject, name, sender), body: general ? String(campaign.greeting_text || '').trim() + '\n\n' + body : body };
+}
+/** What the draft card is filled with: the campaign's text for the people actually chosen. { subject, body } or null (unknown campaign, or no text). */
+function campaignDraft(campaignId, targets, sender, which) {
+  const c = getCampaigns().filter(x => x.id === campaignId)[0];
+  return c && targets && targets.length ? campaignText_(c, targets, sender, which || 'body') : null;
+}
+/** The campaign's recipients as Targets rows, in the campaign's order (people no longer in Targets are dropped). */
+function campaignTargets(campaign) {
+  const all = getTargets();
+  return campaign.targets.map(e => all.filter(t => String(t.email).toLowerCase() === e)[0]).filter(Boolean);
+}
+
 // ======================= EVIDENCE UPLOAD (docs/features/EVIDENCE_UPLOAD.md) =======================
 // Shown and used only while the GROUP switch is on (the gateway's config answer, features.evidenceUpload). The library builds and posts;
 // the container keeps the member's consent copy and the upload queue.
@@ -1431,14 +1498,48 @@ function isDone(entry, message) {
 }
 
 // ---- event builders: pure (they read Gmail but write nothing). The container queues the result in its outbox. ----
-function buildSentEvent(msgId, senderEmail, entry, threadId) {
+function buildSentEvent(msgId, senderEmail, entry, threadId, campaignId, textOrigin) {
   const m = GmailApp.getMessageById(msgId);
   const ev = messageEvidence(m);
   return makeEvent({
     sender: senderEmail, recipients: entry.recipients, topic: entry.topic, kind: 'sent', value: '',
     time: m.getDate().toISOString(), threadId,
-    eventId: makeEventId(senderEmail, 'sent', msgId), rfcMessageId: ev.rfcMessageId, from: firstEmail(m.getFrom()), rawSha256: ev.rawSha256
+    eventId: makeEventId(senderEmail, 'sent', msgId), rfcMessageId: ev.rfcMessageId, from: firstEmail(m.getFrom()), rawSha256: ev.rawSha256,
+    campaignId: campaignId !== undefined ? campaignId : entry.campaignId || '', textOrigin: textOrigin || ''   // a campaign thread's later sent rows keep its id
   });
+}
+/** A member joined a campaign (schema v2). One per member and campaign: the eventId has no time, so a second join dedupes. */
+function buildJoinEvent(senderEmail, campaignId) {
+  return makeEvent({ sender: senderEmail, kind: 'join', value: 'joined', campaignId, eventId: makeEventId(senderEmail, 'join', campaignId), time: new Date().toISOString() });
+}
+/**
+ * "Stop tracking this conversation" (value 'untracked') or tracking it again (value 'tracked'), schema v2 (docs/features/UNTRACK.md section 3).
+ * The log only grows, so this is a marker row: the latest one per member and conversation decides whether the conversation counts. `time` is now,
+ * and the eventId carries the same string, so several markers per conversation are possible. Every other field stays empty.
+ */
+function buildUntrackEvent(threadId, senderEmail, value) {
+  if (UNTRACK_VALUES.indexOf(value) === -1) throw new Error('Unknown untrack value: ' + value);
+  const now = new Date().toISOString();
+  return makeEvent({ kind: 'untrack', value, threadId, sender: senderEmail, time: now, eventId: makeEventId(senderEmail, 'untrack', threadId + ':' + now) });
+}
+
+// ---- how the sent text relates to the offered text (frozen normalization, docs/features/CAMPAIGNS.md section 3) ----
+/** CRLF -> LF; bidi controls dropped; each line trimmed, space/tab runs collapsed; blank lines at the ends dropped, runs of blank lines made one; NFC. */
+function normalizeOffered_(text) {
+  const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').replace(/[‎‏‪-‮⁦-⁩]/g, '').normalize('NFC')
+    .split('\n').map(l => l.replace(/[ \t]+/g, ' ').trim());
+  const out = [];
+  lines.forEach(l => { if (l || (out.length && out[out.length - 1])) out.push(l); });
+  while (out.length && !out[out.length - 1]) out.pop();
+  return out.join('\n');
+}
+/** The hash the container keeps for the text it offered (the draft card's text). */
+function hashOffered(text) { return sha256Hex(normalizeOffered_(text)); }
+/** template | edited | gemini | gemini_edited; '' when nothing was offered (offeredHash empty) or the sent text is unknown. */
+function textOriginOf(offeredHash, offeredBy, sentText) {
+  if (!offeredHash || sentText === null || sentText === undefined || !String(sentText).trim()) return '';
+  const same = hashOffered(sentText) === offeredHash;
+  return offeredBy === 'gemini' ? (same ? 'gemini' : 'gemini_edited') : (same ? 'template' : 'edited');
 }
 
 function buildReplyEvent(msgId, threadId, llmTag, llmRationale, finalTag, senderEmail, entry, rubric) {
@@ -1967,10 +2068,10 @@ UI_STRINGS.en = {
   'reply.nOfN': 'Reply {0} of {1} in this thread', 'reply.reviewing': 'Reviewing reply', 'reply.aiSuggests': 'Gemini suggests:',
   'reply.aiPick': '(AI pick)', 'reply.howHelpful': 'Tap a rating to save it and go to the next item', 'reply.howHelpfulFix': 'Tap a different rating to change it', 'set.rtlHint': 'Gmail is not in Hebrew, so this panel is laid out left to right. To lay it out right to left, set the language of Gmail to Hebrew.', 'set.rtlLink': 'Gmail language settings', 'wel.rtlNote': 'Gmail is in another language, so in Hebrew this panel stays laid out left to right unless Gmail is also set to Hebrew.', 'reply.howHelpfulOne': 'Tap a rating to save it', 'reply.currentRating': 'Current rating', 'reply.rubricHeader': "Full definitions (the group's rubric)",
   'tag.helpful': 'Helpful', 'tag.unhelpful': 'Unhelpful', 'tag.non-answer': 'Non-answer', 'tag.refusal': 'Refusal',
-  'tagdef.helpful': 'A relevant, detailed answer that resolves your inquiry.',
-  'tagdef.unhelpful': 'A partial or general answer: it touches your question but does not resolve it.',
+  'tagdef.helpful': 'Deals directly with your question and gives real information, or a clear commitment to act or a timeline.',
+  'tagdef.unhelpful': 'Touches your topic but does not resolve it: little real information, or handling put off without a good explanation.',
   'tagdef.non-answer': 'Only confirms receipt, or refers you on without substance: "received", "forwarded for handling", an auto-reply.',
-  'tagdef.refusal': "An explicit refusal to help (for example: it is not the union's role).",
+  'tagdef.refusal': "An explicit refusal to handle your inquiry or give the service you asked for (for example: it is not the IMA's role).",
   'lbl.from': 'From:', 'lbl.to': 'To:', 'lbl.cc': 'Cc:', 'lbl.subject': 'Subject:', 'lbl.subjectField': 'Subject', 'lbl.noText': '(no text)', 'lbl.noSubject': '(no subject)',
   'lbl.yourLast': 'Your last message', 'lbl.theirLast': 'Their last message',
   'status.title': 'Ignored or resolved?',
@@ -2222,10 +2323,10 @@ UI_STRINGS.he = {
   'reply.nOfN': 'תשובה {0} מתוך {1} בהתכתבות', 'reply.reviewing': 'בדיקת תשובה', 'reply.aiSuggests': 'Gemini מציע:',
   'reply.aiPick': '(ההצעה של Gemini)', 'reply.howHelpful': 'הקישו על דירוג כדי לשמור אותו ולעבור לפריט הבא', 'reply.howHelpfulFix': 'הקישו על דירוג אחר כדי לשנות', 'set.rtlHint': 'Gmail לא מוגדר בעברית, ולכן החלונית מסודרת משמאל לימין. כדי שתהיה מימין לשמאל, הגדירו את השפה של Gmail לעברית.', 'set.rtlLink': 'הגדרות השפה של Gmail', 'wel.rtlNote': 'Gmail מוגדר בשפה אחרת, ולכן בעברית החלונית תישאר מסודרת משמאל לימין, אלא אם גם Gmail יוגדר בעברית.', 'reply.howHelpfulOne': 'הקישו על דירוג כדי לשמור אותו', 'reply.currentRating': 'הדירוג הנוכחי', 'reply.rubricHeader': 'ההגדרות המלאות של הקבוצה',
   'tag.helpful': 'מועילה', 'tag.unhelpful': 'לא מועילה', 'tag.non-answer': 'תשובה ריקה', 'tag.refusal': 'סירוב',
-  'tagdef.helpful': 'מענה ענייני ומפורט שפותר את הפנייה.',
-  'tagdef.unhelpful': 'מענה חלקי או כללי: נוגע בשאלה אבל לא פותר אותה.',
+  'tagdef.helpful': 'מתייחסת ישירות לפנייה ונותנת מידע של ממש, או התחייבות ברורה לפעולה או ללוח זמנים.',
+  'tagdef.unhelpful': 'נוגעת בנושא אבל לא פותרת אותו: מעט מידע של ממש, או דחייה של הטיפול בלי הסבר מספק.',
   'tagdef.non-answer': 'רק אישור קבלה, או הפניה בלי תוכן: "התקבל", "הועבר לטיפול", מענה אוטומטי.',
-  'tagdef.refusal': 'סירוב מפורש לעזור (למשל: זה לא תפקידה של הר"י).',
+  'tagdef.refusal': 'סירוב מפורש לטפל בפנייה או לתת את השירות שביקשתם (למשל: זה לא תפקידה של הר"י).',
   'lbl.from': 'מאת:', 'lbl.to': 'אל:', 'lbl.cc': 'עותק:', 'lbl.subject': 'נושא:', 'lbl.subjectField': 'נושא ההודעה', 'lbl.noText': '(אין טקסט)', 'lbl.noSubject': '(ללא נושא)',
   'lbl.yourLast': 'ההודעה האחרונה שלכם', 'lbl.theirLast': 'ההודעה האחרונה שלהם',
   'status.title': 'התעלמות או טופל?',
@@ -2511,6 +2612,98 @@ Object.assign(UI_STRINGS.he, {
   'ev.thrQueued': 'בהעלאה (ברקע)',
   'ev.thrBtn': 'העלאה',
   'ev.back': 'חזרה'
+});
+// ===== campaigns (docs/features/CAMPAIGNS.md). Campaign titles, summaries and texts are Hebrew only and are shown as they come. =====
+Object.assign(UI_STRINGS.en, {
+  'camp.header': 'Campaigns',
+  'camp.join': 'Join',
+  'camp.write': 'Write the inquiry',
+  'camp.sentRow': 'Sent · {0} replies in the group',
+  'camp.sentRowHidden': 'Sent',
+  'camp.dates': 'From {0} to {1}',
+  'camp.stats': 'In the group: {0} joined · {1} inquiries sent · {2} answered',
+  'camp.statsHidden': 'Group totals appear once enough members take part.',
+  'camp.joinWrite': 'Join and write',
+  'camp.notForMe': 'Not for me',
+  'camp.declined': 'Hidden. Nothing was recorded.',
+  'camp.gone': 'This campaign is no longer active.',
+  'camp.forCampaign': 'Campaign',
+  'camp.noText': 'This campaign has no text to offer. Ask the campaign manager.',
+  // ===== WP5: nudges, messages, follow-up row, Settings switch =====
+  'camp.msgHeader': 'Message from the group',
+  'camp.followRow': 'Follow up: {0}',
+  'camp.followHint': 'No reply for {0} days.',
+  'set.campMailText': 'Campaign emails',
+  'set.campMailHint': 'Reminders and messages about campaigns you joined; at most one email a day',
+  'settings.campMailTurnedOn': 'Campaign emails turned on.',
+  'settings.campMailTurnedOff': 'Campaign emails turned off. The rows on the home card stay.',
+  'campmail.nudgeSubject': 'IMA Reply Tracking: your inquiry for the campaign "{0}"',
+  'campmail.nudgeAfter': 'You joined the campaign "{0}" but have not sent your inquiry yet.',
+  'campmail.nudgeEnding': 'The campaign "{0}" ends on {1} and your inquiry has not been sent yet.',
+  'campmail.how': 'To write it: open Gmail and the IMA Reply Tracking panel, then Campaigns, then "Write the inquiry".',
+  'campmail.open': 'Open Gmail and the IMA Reply Tracking panel:',
+  'campmail.msgSubject': 'IMA Reply Tracking: a message about the campaign "{0}"',
+  'campmail.msgFrom': 'A message from the group about the campaign "{0}":',
+  'campmail.footer': 'Campaign emails are sent at most once a day. To turn them off: Settings, Campaign emails.'
+});
+Object.assign(UI_STRINGS.he, {
+  'camp.header': 'קמפיינים',
+  'camp.join': 'הצטרפות',
+  'camp.write': 'כתבו את הפנייה',
+  'camp.sentRow': 'נשלחה · {0} תשובות בקבוצה',
+  'camp.sentRowHidden': 'נשלחה',
+  'camp.dates': 'מ-{0} עד {1}',
+  'camp.stats': 'בקבוצה: {0} הצטרפו · {1} פניות נשלחו · {2} נענו',
+  'camp.statsHidden': 'סיכומי הקבוצה יופיעו כשמספיק חברים ישתתפו.',
+  'camp.joinWrite': 'הצטרפות וכתיבה',
+  'camp.notForMe': 'לא מתאים לי',
+  'camp.declined': 'הקמפיין הוסתר. שום דבר לא נרשם.',
+  'camp.gone': 'הקמפיין הזה כבר לא פעיל.',
+  'camp.forCampaign': 'קמפיין',
+  'camp.noText': 'לקמפיין הזה אין טקסט להציע. פנו למנהל הקמפיין.',
+  // ===== WP5: nudges, messages, follow-up row, Settings switch =====
+  'camp.msgHeader': 'הודעה מהקבוצה',
+  'camp.followRow': 'מעקב: {0}',
+  'camp.followHint': 'אין תשובה כבר {0} ימים.',
+  'set.campMailText': 'מיילים על קמפיינים',
+  'set.campMailHint': 'תזכורות והודעות על קמפיינים שהצטרפתם אליהם; לכל היותר מייל אחד ביום',
+  'settings.campMailTurnedOn': 'המיילים על קמפיינים הופעלו.',
+  'settings.campMailTurnedOff': 'המיילים על קמפיינים כובו. השורות במסך הבית נשארות.',
+  'campmail.nudgeSubject': 'מעקב תשובות הר"י: הפנייה שלכם בקמפיין "{0}"',
+  'campmail.nudgeAfter': 'הצטרפתם לקמפיין "{0}" ועדיין לא שלחתם את הפנייה.',
+  'campmail.nudgeEnding': 'הקמפיין "{0}" מסתיים ב-{1} והפנייה שלכם עדיין לא נשלחה.',
+  'campmail.how': 'לכתיבתה: פתחו את Gmail ואת חלונית התוסף IMA Reply Tracking, ואז קמפיינים, ואז "כתבו את הפנייה".',
+  'campmail.open': 'פתחו את Gmail ואת חלונית התוסף IMA Reply Tracking:',
+  'campmail.msgSubject': 'מעקב תשובות הר"י: הודעה על הקמפיין "{0}"',
+  'campmail.msgFrom': 'הודעה מהקבוצה על הקמפיין "{0}":',
+  'campmail.footer': 'מיילים על קמפיינים נשלחים לכל היותר פעם ביום. לכיבוי: הגדרות, מיילים על קמפיינים.'
+});
+// ===== untrack (docs/features/UNTRACK.md): stop tracking a conversation tracked by mistake =====
+Object.assign(UI_STRINGS.en, {
+  'thr.untrack': 'Stop tracking',
+  'untrack.title': 'Stop tracking this conversation?',
+  'untrack.body': 'It won\'t count in the group\'s results.<br>What was already recorded stays in the database, marked "not an inquiry".<br>Nothing changes in your Gmail.<br>Changed your mind? Open the email and press "Track this conversation".',
+  'untrack.yes': 'Stop tracking',
+  'untrack.back': 'Back',
+  'untrack.done': 'Stopped tracking. It won\'t count in the group\'s results.',
+  'untrack.refused': 'Stopping tracking of "{0}" could not be recorded, so it is tracked again.',
+  'untrack.offline': 'Couldn\'t reach the group database, so tracking didn\'t start. Try again in a minute.',
+  'ctx.untrackedTitle': 'Not tracked',
+  'ctx.untrackedNote': 'You stopped tracking this conversation. Tracking it again brings back your earlier ratings.',
+  'ctx.retracked': 'Tracked again. Your earlier ratings are back.'
+});
+Object.assign(UI_STRINGS.he, {
+  'thr.untrack': 'הפסקת המעקב',
+  'untrack.title': 'להפסיק לעקוב אחרי ההתכתבות?',
+  'untrack.body': 'היא לא תיספר בתוצאות הקבוצה.<br>מה שכבר נרשם נשאר במאגר הנתונים, מסומן "לא פנייה".<br>שום דבר לא משתנה ב-Gmail שלכם.<br>התחרטתם? פתחו את המייל ולחצו "התחלת מעקב".',
+  'untrack.yes': 'הפסקת המעקב',
+  'untrack.back': 'חזרה',
+  'untrack.done': 'המעקב הופסק. ההתכתבות לא תיספר בתוצאות הקבוצה.',
+  'untrack.refused': 'לא הצלחנו לרשום את הפסקת המעקב אחרי "{0}", ולכן היא שוב במעקב.',
+  'untrack.offline': 'לא הצלחנו להגיע למאגר הנתונים, ולכן המעקב לא התחיל. נסו שוב בעוד דקה.',
+  'ctx.untrackedTitle': 'לא במעקב',
+  'ctx.untrackedNote': 'הפסקתם את המעקב אחרי ההתכתבות הזו. התחלת מעקב מחדש תחזיר את הדירוגים הקודמים.',
+  'ctx.retracked': 'המעקב חזר. הדירוגים הקודמים חזרו.'
 });
 /** All interface texts for one language ('he' | 'en'); a key missing in Hebrew falls back to English. */
 function getStrings(lang) {
