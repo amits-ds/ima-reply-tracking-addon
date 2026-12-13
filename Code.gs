@@ -19,7 +19,7 @@
 // DEVELOPMENT TOOLS (the "Test Gemini on sample cases" button and its upload of results). false in git and in every release; tools/sync_all.py
 // switches it on in the TEST copy only, and `tools/release.py check` refuses a production push if it is not false here.
 const DEV_TOOLS = false;
-const CODE_VERSION = 'v4'; // bump whenever you redistribute this Code.gs / appsscript.json
+const CODE_VERSION = 'v5'; // bump whenever you redistribute this Code.gs / appsscript.json
 
 // ======================= VERSION CHECK (cached 6h so the homepage stays fast) =======================
 function checkVersions() {
@@ -786,6 +786,10 @@ function onCheckNow() {
   } catch (err) { return pushTo(buildErrorCard(err)); }
 }
 /** Counts for the home card, from the cached inquiry states (no Gmail reads here: the home card must open fast). */
+// A recorded silence stays in "Waiting for the IMA" (time to follow up) until its last message is this old; then it moves to the fold (owner, 13 Dec 2026).
+const IGNORED_FOLD_DAYS = 45;
+function folded_(e, s) { return !!(e.silentSince && s && daysSince_(s.last) >= IGNORED_FOLD_DAYS); }
+
 function inquirySummary_() {
   const map = getThreadMap();
   const st = (getBlob('inqState', null) || {}).states || {};
@@ -793,6 +797,7 @@ function inquirySummary_() {
   Object.keys(map).forEach(id => {
     const e = map[id], s = st[id];
     if (e.closed || !s) return;
+    if (s.lastMine && folded_(e, s)) return;   // listed under "Ignored by the IMA", not as waiting
     if (s.lastMine) {
       out.waitingIma++;
       const d = daysSince_(s.last);
@@ -1441,7 +1446,17 @@ function buildStepCardInner() {
     if (!back) restoreLeftovers_();                  // skipped / "decide later" stay under "Needs you"
     clearSession();
     if (inlineUploadAllowed()) { try { flushOutbox({ maxMs: 15000 }); } catch (e) { /* stays queued */ } }   // best effort, only if uploads have been fast
-    if (back) { UP.deleteProperty('sessReturn'); return buildThreadCard(back); }
+    if (back) {
+      UP.deleteProperty('sessReturn');
+      // A reply that arrived after the last refresh leaves this thread's cached state stale ("still waiting for the IMA"). Re-read only
+      // THAT thread, and only if the cache has not seen the rated reply yet (usually it has: no Gmail read at all). A full review refreshes
+      // its threads once, below, so it needs nothing per rating.
+      try {
+        const known = ((getBlob('inqState', null) || {}).states || {})[back], m = getThreadMap()[back];
+        if (m && !(known && queue.every(x => x.threadId !== back || x.type !== 'reply' || x.msgId === known.lastUnionMsgId))) refreshInquiryStates_({ [back]: m }, 5000, true);
+      } catch (e) { /* the next check refreshes it */ }
+      return buildThreadCard(back);
+    }
     const st = sessStats_();
     st.auto = st.auto.concat(getBlob('autoNew', []).filter(a => !st.auto.some(x => x.threadId === a.threadId)));   // also what the daily check recorded
     delBlob('autoNew');
@@ -1963,15 +1978,16 @@ function buildInquiriesCard() {
   const ids = Object.keys(map);
   builder.setHeader(header(t('inq.title'), ui(scan && scan.unionThreadsFound ? t('inq.sub', scan.registered || ids.length, scan.unionThreadsFound) : t('inq.subN', ids.length))));
   addMenu_(builder);
-  const you = [], ima = [], closed = [];
+  const you = [], ima = [], ignored = [], closed = [];
   ids.forEach(id => {
     const e = map[id], s = st[id];
     if (e.closed) { closed.push(id); return; }
     if (!s) { ima.push(id); return; }
-    if (!s.lastMine && s.unionReplied) you.push(id); else ima.push(id);
+    if (!s.lastMine && s.unionReplied) you.push(id); else if (folded_(e, s)) ignored.push(id); else ima.push(id);   // silent long enough: folded away, still open
   });
   const lastOf = id => (st[id] && st[id].last) || '';
   ima.sort((a, b) => (lastOf(a) < lastOf(b) ? -1 : 1));       // longest wait first
+  ignored.sort((a, b) => (lastOf(a) < lastOf(b) ? 1 : -1));   // newest silence first
   you.sort((a, b) => (lastOf(a) < lastOf(b) ? 1 : -1));
   const subjectOf = id => userText(esc(map[id].subject || (st[id] && st[id].subject) || t('lbl.noSubject')));
   const topLine = id => userText(esc(map[id].topic || '')) + (map[id].recipients ? ' · ' + userText(esc(String(map[id].recipients).split(',')[0])) : '');
@@ -1997,9 +2013,15 @@ function buildInquiriesCard() {
     const s = CardService.newCardSection().setHeader(ui(t('inq.waitingIma', ima.length)));
     ima.slice(0, INQ_ROWS).forEach(id => {
       const x = st[id];
-      const bottom = !x ? '' : map[id].silentSince ? t('inq.unanswered', daysWord(daysSince_(x.last))) : t('inq.sentDays', fmtDate(x.last), daysWord(daysSince_(x.last)));
+      const bottom = !x ? '' : t('inq.sentDays', fmtDate(x.last), daysWord(daysSince_(x.last)));
       s.addWidget(row_({ icon: 'schedule', top: topLine(id), text: subjectOf(id), bottom: ui(bottom), fn: 'onThread', params: { threadId: id }, endIcon: endOf(id) }));
     });
+    builder.addSection(s);
+  }
+  if (ignored.length) {
+    const s = CardService.newCardSection().setHeader(ui(t('inq.ignored', ignored.length))).setCollapsible(true).setNumUncollapsibleWidgets(0);
+    s.addWidget(para('<i>' + t('inq.ignoredHint', IGNORED_FOLD_DAYS) + '</i>'));
+    ignored.slice(0, INQ_ROWS).forEach(id => s.addWidget(row_({ icon: 'notifications_off', top: topLine(id), text: subjectOf(id), bottom: ui(t('inq.unanswered', daysWord(daysSince_(st[id].last)))), fn: 'onThread', params: { threadId: id }, endIcon: endOf(id) })));
     builder.addSection(s);
   }
   if (scan && (scan.newThreads || scan.olderThreads)) {

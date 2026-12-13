@@ -41,7 +41,7 @@ const TAGS = ['helpful', 'unhelpful', 'non-answer', 'refusal'];
 // kind 'untrack' (docs/features/UNTRACK.md): the latest marker per conversation decides. One line, no trailing comment: contract.test.js reads it.
 const UNTRACK_VALUES = ['untracked', 'tracked'];
 const AUTO_SCAN_LIMIT = 40;
-const LIBRARY_VERSION = '4'; // plain integer, numerically matching the Apps Script library deployment version you publish
+const LIBRARY_VERSION = '5'; // plain integer, numerically matching the Apps Script library deployment version you publish
 
 // Public GitHub repo: Code.gs, appsscript.json and the production build of this file (published since 25 Nov 2026 so members can
 // check it; install/WHY_TRUST_US.md). Publish the BUILD (build/production/lib), never this git copy's placeholders by hand.
@@ -2228,6 +2228,7 @@ UI_STRINGS.en = {
   'inq.needDecision': '{0} conversations need a decision', 'inq.foundDaily': 'Found by the daily check',
   'inq.none': 'No inquiries yet. Start one, or check for conversations with the IMA.', 'inq.find': 'Find a conversation in Gmail',
   'inq.stale': 'Updated {0}. "Check now" on the home card refreshes it.', 'inq.closedItem': 'Closed',
+  'inq.ignored': 'Ignored by the IMA ({0})', 'inq.ignoredHint': 'No reply for {0} days (counted as unanswered after 14). They come back to the active list if the IMA replies.',
   'thr.tracked': 'Tracked · {0}', 'thr.timeline': 'Timeline', 'thr.you': 'You', 'thr.sent': 'Inquiry sent', 'thr.followup': 'Another message sent',
   'thr.toWhom': 'To {0}', 'thr.after': 'after {0}', 'thr.rated': 'Rated: {0}', 'thr.notRated': 'Not rated yet', 'thr.ratedEarlier': 'Rated (the rating is in the group log)',
   'thr.today': 'Today', 'thr.sinceTheirs': '{0} since their reply', 'thr.sinceYours': '{0} since your message',
@@ -2484,6 +2485,7 @@ UI_STRINGS.he = {
   'inq.needDecision': '{0} התכתבויות ממתינות להחלטה', 'inq.foundDaily': 'נמצאו בבדיקה היומית',
   'inq.none': 'עוד אין פניות. התחילו פנייה חדשה, או בדקו התכתבויות עם הר"י.', 'inq.find': 'איתור התכתבות ב-Gmail',
   'inq.stale': 'עודכן {0}. "בדיקה עכשיו" בדף הבית מרעננת.', 'inq.closedItem': 'סגורה',
+  'inq.ignored': 'הר"י לא השיבה ({0})', 'inq.ignoredHint': 'אין תשובה כבר {0} יום (נספרות כלא נענו אחרי 14). אם הר"י תשיב, ההתכתבויות יחזרו לרשימה הפעילה.',
   'thr.tracked': 'במעקב · {0}', 'thr.timeline': 'ציר זמן', 'thr.you': 'אתם', 'thr.sent': 'הפנייה נשלחה', 'thr.followup': 'נשלחה הודעה נוספת',
   'thr.toWhom': 'אל {0}', 'thr.after': 'אחרי {0}', 'thr.rated': 'דירוג: {0}', 'thr.notRated': 'עוד לא דורגה', 'thr.ratedEarlier': 'דורגה (הדירוג שמור במאגר הנתונים של הקבוצה)',
   'thr.today': 'היום', 'thr.sinceTheirs': '{0} מאז התשובה', 'thr.sinceYours': '{0} מאז ההודעה שלכם',
