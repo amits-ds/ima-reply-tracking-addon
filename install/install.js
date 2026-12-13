@@ -177,7 +177,15 @@ async function join(state, email, token) {
 
 // ---- 4. project ----
 async function fetchBytes(url) {
-  const res = await fetch(url, { redirect: 'follow' });
+  let res;
+  // Node's fetch gives up after a fixed 10 s connect timeout; a brief GitHub hiccup must not end the install (seen 13 Dec 2026).
+  for (let i = 1; ; i++) {
+    try { res = await fetch(url, { redirect: 'follow' }); break; } catch (e) {
+      logOnly('download try ' + i + ' failed: ' + url + ' ' + (e.cause && e.cause.code || e.message));
+      if (i === 4) throw new Fatal('Could not reach GitHub to download the add-on (' + (e.cause && e.cause.code || e.message) + ').', 'Check your internet connection and run the installer again.');
+      await new Promise(s => setTimeout(s, 3000 * i));
+    }
+  }
   if (!res.ok) throw new Fatal('Could not download ' + url + ' (HTTP ' + res.status + ').', 'Try again later.');
   return Buffer.from(await res.arrayBuffer());
 }
@@ -215,30 +223,40 @@ function sanity(files) {
  * The member's existing add-on projects, newest first, found by title in their Drive: on another computer (or after the local state
  * was lost) the installer then updates that copy instead of creating a second one (a new copy is a new OAuth client = a new "copy"
  * for the gateway's limit, with empty add-on storage). clasp's sign-in may list file names (drive.metadata.readonly). Never throws:
- * on any problem it returns [] and the installer creates a project as before.
+ * on any problem it returns null (then the installer trusts its local memory, or creates a project).
  */
 async function findExistingProjects() {
   try {
     const t = readTokens();
     const body = new URLSearchParams({ client_id: t.client_id, client_secret: t.client_secret, refresh_token: t.refresh_token, grant_type: 'refresh_token' });
     const tok = await (await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body })).json();
-    if (!tok.access_token) return [];
+    if (!tok.access_token) return null;
     const q = "mimeType='application/vnd.google-apps.script' and name='" + CONFIG.projectTitle.replace(/'/g, "\\'") + "' and 'me' in owners and trashed=false";
     const url = 'https://www.googleapis.com/drive/v3/files?pageSize=10&orderBy=modifiedTime%20desc&fields=files(id,modifiedTime)&q=' + encodeURIComponent(q);
     const res = await fetch(url, { headers: { Authorization: 'Bearer ' + tok.access_token } });
     const j = await res.json();
     logOnly('existing projects: HTTP ' + res.status + ' ' + JSON.stringify(j).slice(0, 500));
-    return res.ok && Array.isArray(j.files) ? j.files : [];
-  } catch (e) { logOnly('existing projects: ' + e); return []; }
+    return res.ok && Array.isArray(j.files) ? j.files : null;
+  } catch (e) { logOnly('existing projects: ' + e); return null; }
 }
 async function ensureProject(state) {
-  if (!state.scriptId && !FLAG.dry) {
-    const found = await findExistingProjects();
-    if (found.length) {
-      state.scriptId = found[0].id;
-      saveState(state);
-      say('  found your add-on in your Google account' + (found.length > 1 ? ' (the most recently changed of ' + found.length + ' copies)' : '') + ': it will be updated');
+  // Always look in Drive, also when this computer remembers a project: a member who installed on two computers before 25 Nov 2026 has
+  // two copies, and we cannot tell which one Gmail runs. So every copy gets the same files (storage is untouched by a push).
+  let others = [];
+  if (!FLAG.dry) {
+    const list = await findExistingProjects();   // null = the search failed: then trust this computer's memory
+    const found = (list || []).map(f => f.id);
+    if (list && state.scriptId && !found.includes(state.scriptId)) {   // remembered project was trashed (seen 13 Dec 2026) or is gone
+      logOnly('remembered project ' + state.scriptId + ' is not in Drive any more');
+      state.scriptId = null;
     }
+    if (!state.scriptId && found.length) {
+      state.scriptId = found[0];
+      saveState(state);
+      say('  found your add-on in your Google account: it will be updated');
+    }
+    others = found.filter(id => id !== state.scriptId);
+    if (others.length) say('  you have ' + (others.length + 1) + ' copies of the add-on in your Google account: all of them will be updated');
   }
   state.updating = !!state.scriptId;
   step(state.scriptId ? 'Updating your add-on project' : 'Creating your add-on project');
@@ -277,7 +295,17 @@ async function ensureProject(state) {
     fs.writeFileSync(path.join(PROJ, '.clasp.json'), JSON.stringify({ scriptId: state.scriptId, rootDir: '' }));
     const p = clasp(['push', '-f'], { cwd: PROJ });
     logOnly(p.out);
-    if (p.status === 0) { say('  done'); return; }
+    if (p.status === 0) {
+      for (const id of others) {   // best effort: the remembered copy is done; a failure here is only logged
+        fs.writeFileSync(path.join(PROJ, '.clasp.json'), JSON.stringify({ scriptId: id, rootDir: '' }));
+        const o = clasp(['push', '-f'], { cwd: PROJ });
+        logOnly('other copy ' + id + ': ' + o.out);
+        if (o.status !== 0) say('  could not update the copy ' + id + ' (details: ' + LOG + ')');
+      }
+      fs.writeFileSync(path.join(PROJ, '.clasp.json'), JSON.stringify({ scriptId: state.scriptId, rootDir: '' }));
+      say('  done');
+      return;
+    }
     if (/Apps Script API|not enabled|has not been used|disabled/i.test(p.out)) { await waitForApiSwitch(); continue; }
     if (/library|Library|not found|permission/i.test(p.out)) throw new Fatal('Your account cannot see the shared library.', 'Tell the organizer (the library must be shared "Anyone with the link: Viewer"). Details: ' + LOG);
     throw new Fatal('Could not upload the add-on files.', 'Details: ' + LOG);

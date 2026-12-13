@@ -22,7 +22,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $Repo = 'amits-ds/ima-reply-tracking-addon'
 $Ref = 'main'                                         # replaced by tools/release.py with the release tag
-$ExpectedInstallJsSha256 = '6b61c7b7a123ae22eb72894438f73b354abfbe898e9c656a685588450c0486b0'   # replaced by tools/release.py: SHA-256 of install.js for this release
+$ExpectedInstallJsSha256 = 'a453eacbfe380aa064100b3e6f8cdea3ac10094124a7b191fabb41ed8f5cf5b4'   # replaced by tools/release.py: SHA-256 of install.js for this release
 $Root = Join-Path $env:USERPROFILE '.ima-reply-tracking'
 $NodeDir = Join-Path $Root 'node'
 New-Item -ItemType Directory -Force $Root | Out-Null

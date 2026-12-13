@@ -13,7 +13,7 @@ set -euo pipefail
 
 REPO="amits-ds/ima-reply-tracking-addon"
 REF="main"                                          # replaced by tools/release.py with the release tag
-EXPECTED_SHA256="6b61c7b7a123ae22eb72894438f73b354abfbe898e9c656a685588450c0486b0"            # replaced by tools/release.py: SHA-256 of install.js for this release
+EXPECTED_SHA256="a453eacbfe380aa064100b3e6f8cdea3ac10094124a7b191fabb41ed8f5cf5b4"            # replaced by tools/release.py: SHA-256 of install.js for this release
 ROOT="$HOME/.ima-reply-tracking"
 NODE_DIR="$ROOT/node"
 mkdir -p "$ROOT"
