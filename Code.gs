@@ -19,7 +19,7 @@
 // DEVELOPMENT TOOLS (the "Test Gemini on sample cases" button and its upload of results). false in git and in every release; tools/sync_all.py
 // switches it on in the TEST copy only, and `tools/release.py check` refuses a production push if it is not false here.
 const DEV_TOOLS = false;
-const CODE_VERSION = 'v5'; // bump whenever you redistribute this Code.gs / appsscript.json
+const CODE_VERSION = 'v6'; // bump whenever you redistribute this Code.gs / appsscript.json
 
 // ======================= VERSION CHECK (cached 6h so the homepage stays fast) =======================
 function checkVersions() {
@@ -42,6 +42,11 @@ function checkVersions() {
   } catch (e) { /* best-effort — never block the homepage */ }
   try { cache.put(cacheKey, JSON.stringify(notices), 6 * 3600); } catch (e) { /* ignore */ }
   return notices;
+}
+/** Background run: asks GitHub again, so the home card finds the answer in the cache. */
+function refreshVersionNotices_() {
+  CacheService.getUserCache().remove('verNotices_' + CODE_VERSION + '_' + lang_());
+  checkVersions();
 }
 
 // ======================= PERSONAL SECRETS (read here, never in the library) =======================
@@ -225,22 +230,24 @@ function enqueueEvent(ev) {
       UP.setProperty('outboxN', String(n));
       throw new Error(t('err.outboxFull', OUTBOX_MAX));
     }
+    if (n === 0) UP.setProperty('outboxSince', String(Date.now()));   // age of the oldest waiting record (see ensureTrigger_)
     UP.setProperty('outboxN', String(n + 1));
+    UP.setProperty(key, JSON.stringify(ev));
+    // The first waiting record makes sure the trigger exists, also for a member who never opens the home card (card beside an email).
+    if (n === 0) { try { maybeScan_(); } catch (e) { /* the next home open does it */ } }
+    return;
   }
   UP.setProperty(key, JSON.stringify(ev));
 }
 
 function identityToken() { try { return ScriptApp.getIdentityToken(); } catch (e) { return null; } }
 /**
- * The gateway call is the one thing in a click that can be slow (measured: usually 3-4 s, but one call took ~35 s, apparently a cold start
- * of the web app; Apps Script gives no way to set a fetch timeout). So an upload is only attempted INSIDE a click when the last one was
- * fast and successful; otherwise events just wait and the user presses "Upload now" (or the background trigger runs).
+ * No click waits for an upload (owner, 14 Dec 2026): the background trigger uploads every SYNC_HOURS, and every member has it,
+ * whether or not the Settings "daily check" is on. "Upload now" stays. Apps Script has no fetch timeout and one gateway call took
+ * ~35 s once, so a click only asks the gateway when it needs the answer.
  */
-const INLINE_UPLOAD_MAX_MS = 6000;
-function inlineUploadAllowed() {
-  const st = getUploadStatus();
-  return !st || (st.ok !== false && (st.ms || 0) <= INLINE_UPLOAD_MAX_MS);
-}
+const QUICK_MS = 6000;               // "the last settings refresh was quick" (configRefreshQuick_)
+const STUCK_OUTBOX_MS = 6 * 3600 * 1000;   // the background run should have uploaded by now
 function setUploadStatus(obj) {
   UP.setProperty('uploadStatus', JSON.stringify(Object.assign({ at: new Date().toISOString() }, obj)));
   // When uploads started failing (the home card's banner appears only after a day of failures, not on one slow call).
@@ -295,7 +302,7 @@ function refreshConfig_(cached) {
 function configRefreshQuick_() {
   const st = getConfigStatus();
   if (!st) return true;
-  if (st.ok === false || (st.ms || 0) > INLINE_UPLOAD_MAX_MS) return Date.now() - (Date.parse(st.at) || 0) > 3600 * 1000;
+  if (st.ok === false || (st.ms || 0) > QUICK_MS) return Date.now() - (Date.parse(st.at) || 0) > 3600 * 1000;
   return true;
 }
 function setConfigStatus(obj) { UP.setProperty('cfgStatus', JSON.stringify(Object.assign({ at: new Date().toISOString() }, obj))); }
@@ -320,7 +327,7 @@ function flushOutbox(opts) {
       const keys = Object.keys(all).filter(k => k.indexOf('o_') === 0).sort();
       total.remaining = keys.length;
       UP.setProperty('outboxN', String(keys.length));   // re-sync the enqueue counter with the truth
-      if (!keys.length) { setUploadStatus({ ok: true, sent: total.sent, duplicates: total.duplicates, rejected: total.rejected, ms: Date.now() - started }); return total; }
+      if (!keys.length) { UP.deleteProperty('outboxSince'); setUploadStatus({ ok: true, sent: total.sent, duplicates: total.duplicates, rejected: total.rejected, ms: Date.now() - started }); return total; }
       if (Date.now() - started > maxMs) return total;
 
       let batchKeys = keys.slice(0, OUTBOX_BATCH);
@@ -452,12 +459,35 @@ function buttonPair(first, second) {
   return isRtl_() !== panelRtl_() ? CardService.newButtonSet().addButton(second).addButton(first) : CardService.newButtonSet().addButton(first).addButton(second);
 }
 function note(text) { return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(ui(text))).build(); }
+/**
+ * Every answer that changes a card. setStateChanged tells Gmail to drop its saved cards: without it the home card kept its old numbers
+ * after an action on the card beside an email, even after reopening the panel (clicked 25 Dec 2026).
+ */
+function response_() { return CardService.newActionResponseBuilder().setStateChanged(true); }
 function noteAndUpdate(text, card) {
-  return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(ui(text)))
-    .setNavigation(CardService.newNavigation().updateCard(card)).build();
+  return response_().setNotification(CardService.newNotification().setText(ui(text)))
+    .setNavigation(replaceNav_(card)).build();
 }
-function pushTo(card) { return CardService.newActionResponseBuilder().setNavigation(CardService.newNavigation().pushCard(card)).build(); }
-function updateTo(card) { return CardService.newActionResponseBuilder().setNavigation(CardService.newNavigation().updateCard(card)).build(); }
+function pushTo(card) { return response_().setNavigation(CardService.newNavigation().pushCard(card)).build(); }
+function updateTo(card) { return response_().setNavigation(replaceNav_(card)).build(); }
+
+/**
+ * Gmail's Back shows cards as they were built. So after a change made from a conversation card, the whole stack is rebuilt the way the
+ * member got there (`thrFrom`: 'inq' = home > My inquiries > conversation, 'home' = home > conversation, 'ctx' = the card beside an email).
+ * `_fromThread` marks the next response; it is set while its card is built, so updateTo / noteAndUpdate need no change at the call.
+ */
+let _fromThread = false;
+function replaceNav_(card) {
+  const nav = CardService.newNavigation();
+  if (!_fromThread) return nav.updateCard(card);
+  _fromThread = false;
+  const from = UP.getProperty('thrFrom');
+  nav.popToRoot();
+  if (from === 'ctx') return nav.updateCard(card);
+  nav.updateCard(onHomepage());
+  if (from !== 'home') nav.pushCard(buildInquiriesCard());
+  return nav.pushCard(card);
+}
 
 // ======================= SHARED CARD PIECES (redesign, 17 Nov 2026) =======================
 /** A Material icon for a DecoratedText; falls back to a built-in icon if this Gmail does not support Material icons in add-ons. */
@@ -614,19 +644,67 @@ function retrackBase_(id) {
  * its earlier entry could not be fetched from the group log (callers say `untrack.offline`). `base` = a retrackBase_ the caller already has.
  * An untracked conversation comes back with its earlier entry (done, tags...), the chosen topic, and a `tracked` marker in the outbox.
  */
+/** A conversation the last check did not see (an inquiry just sent) counts in "Tracking X of Y" at once. */
+function noteNewConversation_(id) {
+  let s;
+  try { s = JSON.parse(UP.getProperty('scanState') || 'null'); } catch (e) { return; }
+  if (!s || !s.missing || s.missing.indexOf(id) !== -1) return;   // one the check did find is counted by trackedCount_
+  s.registered = (s.registered || 0) + 1;
+  s.unionThreadsFound = (s.unionThreadsFound || 0) + 1;
+  UP.setProperty('scanState', JSON.stringify(s));
+}
+/** One conversation was just tracked or written to: its state, so the home counts and lists include it at once. */
+function refreshTracked_(id, entry) {
+  try {
+    refreshInquiryStates_({ [id]: entry }, 3000, true);
+    const s = ((getBlob('inqState', null) || {}).states || {})[id];
+    if (s && s.lastUnionMsgId && !isLogged(entry, s.lastUnionMsgId)) notePending_(id, [s.lastUnionMsgId]);
+  } catch (e) { /* the next check adds it */ }
+}
+/** Adds a conversation's unrated replies to what "replies to rate" is counted from. */
+function notePending_(threadId, msgIds) {
+  const cur = (getBlob('scanIds', null) || {}).pending || [];
+  const add = msgIds.filter(m => !cur.some(p => p[1] === m)).map(m => [threadId, m]);
+  if (add.length) saveScanIds_('pending', cur.concat(add));
+}
+/** A thread card has just read its conversation from Gmail: keep the cached state and the home counts in step (no extra Gmail read). */
+function noteThreadSeen_(threadId, tl, entry) {
+  const items = tl.items;
+  if (!items.length) return;
+  const replies = items.filter(x => x.kind === 'reply');
+  const state = {
+    first: items[0].date, last: items[items.length - 1].date, count: items.length, lastMine: items[items.length - 1].kind === 'sent',
+    unionReplied: replies.length > 0, lastUnionMsgId: replies.length ? replies[replies.length - 1].msgId : '', subject: String(tl.subject || '').slice(0, 80)
+  };
+  const cache = getBlob('inqState', null) || { needsFull: true, states: {} };
+  const old = cache.states[threadId];
+  if (!old || Object.keys(state).some(k => old[k] !== state[k])) {
+    cache.states[threadId] = state;
+    if (!cache.at) cache.at = new Date().toISOString();
+    putBlob('inqState', cache);
+  }
+  notePending_(threadId, replies.filter(x => !isLogged(entry, x.msgId) && !(entry.lastReported && x.date <= entry.lastReported)).map(x => x.msgId));
+}
 function trackThread_(id, topic, entry, base) {
   if (untrackedIds_().indexOf(id) === -1) {
     const e = entry || cfgLib_().buildThreadRegistration(id, topic);
+    if (UP.getProperty('t_' + id) === null) noteNewConversation_(id);
     saveThread(id, e);
     removeIdFrom_('declined', id);
+    refreshTracked_(id, e);
     return e;
   }
   base = base || retrackBase_(id);
   if (!base) return null;
   const fresh = base.full ? (entry || {}) : (entry || cfgLib_().buildThreadRegistration(id, topic));   // from the log: the subject comes from Gmail now
   const restored = Object.assign({}, fresh, base.fields, { topic: topic || base.fields.topic || fresh.topic || '' });
+  const retopic = !!base.fields.topic && restored.topic !== base.fields.topic;
+  if (retopic && outboxCount() + 2 > OUTBOX_MAX) throw new Error(t('err.outboxFull', OUTBOX_MAX));   // both rows or neither
   enqueueEvent(ReplyTrackingLib.buildUntrackEvent(id, myEmail(), 'tracked'));   // may throw (outbox full): nothing has been changed yet
+  // Tracked again under another topic: the log must hear it, because a topic change already there would outrank the new rows.
+  if (retopic) enqueueEvent(ReplyTrackingLib.buildTopicEvent(id, myEmail(), restored.topic, base.fields.topic));
   saveThread(id, restored);
+  refreshTracked_(id, restored);
   removeIdFrom_('untrackedIds', id);
   removeIdFrom_('declined', id);
   const cm = restored.campaignId ? campMap_() : null;
@@ -652,6 +730,7 @@ function markerDone_(ev) {
  * the conversation since (a later marker decides).
  */
 function markerRefused_(ev) {
+  if (ev && ev.kind === 'topic') { topicRefused_(ev); return; }
   if (!ev || ev.kind !== 'untrack') return;
   const id = ev.threadId;
   try {
@@ -682,7 +761,7 @@ function untrackRefusedSection_() {
   if (!list.length) return null;
   delBlob('untrackRefused');
   const s = CardService.newCardSection();
-  list.forEach(x => s.addWidget(row_({ icon: 'warning', text: ui(t('untrack.refused', userText(esc(x.subject || t('lbl.noSubject'))))), fn: 'onThread', params: { threadId: x.threadId } })));
+  list.forEach(x => s.addWidget(row_({ icon: 'warning', text: ui(t('untrack.refused', userText(esc(x.subject || t('lbl.noSubject'))))), fn: 'onThread', params: { threadId: x.threadId, from: 'home' } })));
   return s;
 }
 
@@ -708,13 +787,6 @@ function uploadSummaryHtml(up) {
   return up.duplicates ? t('up.doneDup', up.sent, up.duplicates) : t('up.done', up.sent);
 }
 
-/** Tries an upload when events are waiting and the last attempt was over a minute ago, so the home card self-heals without hammering a down gateway. */
-function maybeAutoFlush() {
-  if (!outboxCount() || !inlineUploadAllowed()) return;
-  const last = parseInt(UP.getProperty('lastFlushAttempt') || '0', 10);
-  if (Date.now() - last > 60000) flushOutbox({ maxMs: 6000, waitMs: 500 });
-}
-
 /**
  * HOME (redesign). Only about work: what needs the member (from the daily check), where their inquiries stand, one status line.
  * Settings, search and the inquiry list are in the ⋮ menu; a new install goes through the welcome first.
@@ -723,7 +795,6 @@ function onHomepage(e) {
   noteLocale_(e);
   if (!welcomeDone_()) return buildWelcomeCard(1);
   try { purgeUntracked_(); } catch (err) { /* the next check does it */ }   // a stale write-back may have restored an untracked conversation
-  try { maybeAutoFlush(); } catch (err) { /* never block the home card */ }
   try { maybeScan_(); } catch (err) { /* never block the home card */ }
   try { settleDrafts_(); } catch (err) { /* a draft sent from Gmail is picked up next time */ }
   const builder = CardService.newCardBuilder();
@@ -741,12 +812,13 @@ function onHomepage(e) {
   // No check for over a day (or never): say so, instead of scanning inside this click. Tapping the row is "Check now".
   // Rows that open something end in a forward arrow (as on the reply card); the action rows are bold (panel reality check, 20 Nov 2026).
   const fwd = forwardIcon_();
-  if (checkIsStale_(scan)) needs.addWidget(row_({ icon: 'update', text: ui(lastCheck ? t('home.staleCheck', whenText_(lastCheck)) : t('home.notChecked')), bottom: ui(t('home.staleHint')), fn: 'onCheckNow', endIcon: fwd }));
+  if (!UP.getProperty('scanOff') && checkIsStale_(scan)) needs.addWidget(row_({ icon: 'update', text: ui(lastCheck ? t('home.staleCheck', whenText_(lastCheck)) : t('home.notChecked')), bottom: ui(t('home.staleHint')), fn: 'onCheckNow', endIcon: fwd }));
   if (replies) needs.addWidget(row_({ icon: 'reply', text: ui('<b>' + (replies === 1 ? t('home.replyToRate') : t('home.repliesToRate', replies)) + '</b>'), bottom: ui(t('home.repliesHint')), fn: 'onReview', endIcon: fwd }));
   if (threads) needs.addWidget(row_({ icon: 'move_to_inbox', text: ui('<b>' + (threads === 1 ? t('home.newConv') : t('home.newConvs', threads)) + '</b>'), bottom: ui(t('home.newConvsHint')), fn: 'onReview', endIcon: fwd }));
   let follow = [];
-  try { follow = campFollowRows_(); } catch (err) { /* never block the home card */ }
-  follow.forEach(f => needs.addWidget(row_({ icon: 'reply', text: ui('<b>' + t('camp.followRow', userText(esc(f.title))) + '</b>'), bottom: ui(t('camp.followHint', f.days)), fn: 'onFollowupFor', params: { threadId: f.threadId }, endIcon: fwd })));
+  try { follow = followRows_(); } catch (err) { /* never block the home card */ }
+  // A button and an end arrow cannot share a row, so these rows have "Hide" instead of the arrow.
+  follow.forEach(f => needs.addWidget(row_({ icon: 'send', text: ui('<b>' + t('follow.row', userText(esc(f.title || t('lbl.noSubject')))) + '</b>'), bottom: ui(t('follow.hint', f.days)), fn: 'onFollowupFor', params: { threadId: f.threadId }, button: button(t('btn.hide'), 'onHideFollow', { threadId: f.threadId }) })));
   if (!replies && !threads && !follow.length) needs.addWidget(row_({ icon: 'check_circle', text: ui(t('home.nothingNeeds')) }));
   builder.addSection(needs);
   try { const msgs = campBannerSection_(); if (msgs) builder.addSection(msgs); } catch (err) { /* never block the home card */ }
@@ -760,8 +832,8 @@ function onHomepage(e) {
   // 'person' (it is the member's move), not 'reply' a second time: "replies to rate" above already uses the reply arrow.
   if (sum.waitingYou) inq.addWidget(row_({ icon: 'person', text: ui(t('home.waitingYou', sum.waitingYou)), bottom: ui(t('home.waitingYouHint')), fn: 'onInquiries', endIcon: fwd }));
   const drafts = pendingDraftCount_();
-  if (drafts) inq.addWidget(row_({ icon: 'drafts', text: ui(drafts === 1 ? t('home.draftOne') : t('home.drafts', drafts)), bottom: ui(t('home.draftsHint')), link: 'https://mail.google.com/mail/#drafts', endIcon: 'open_in_new' }));
-  if (scan && scan.unionThreadsFound) inq.addWidget(row_({ icon: 'radar', text: ui(t('home.coverage', scan.registered || 0, scan.unionThreadsFound)), bottom: ui(t('home.coverageHint')), fn: 'onInquiries', endIcon: fwd }));
+  if (drafts) inq.addWidget(row_({ icon: 'drafts', text: ui(drafts === 1 ? t('home.draftOne') : t('home.drafts', drafts)), bottom: ui(t('home.draftsHint')), link: gmailUrl_(myEmail(), 'drafts'), endIcon: 'open_in_new' }));
+  if (scan && scan.unionThreadsFound) inq.addWidget(row_({ icon: 'radar', text: ui(t('home.coverage', trackedCount_(scan), scan.unionThreadsFound)), bottom: ui(t('home.coverageHint')), fn: 'onInquiries', endIcon: fwd }));
   const n = replies + threads;
   // "New inquiry" sits in the footer when nothing needs review; only when the footer is "Review" does it appear here.
   inq.addWidget(n ? buttonPair(button(t('home.newInquiry'), 'onComposeNewStart'), button(t('home.allInquiries'), 'onInquiries')) : button(t('home.allInquiries'), 'onInquiries'));
@@ -778,7 +850,8 @@ function onHomepage(e) {
 /** "Check now": the daily check on demand (scan, inquiry states, automatic silence), then a fresh home card. */
 function onCheckNow() {
   try {
-    if (configRefreshQuick_()) { try { ensureConfig_({ refresh: true }); } catch (e) { /* the saved copy stays in use */ } }
+    const checked = parseInt(UP.getProperty('cfgCheckedAt') || '0', 10);   // the background checks refresh it too
+    if (Date.now() - checked > 3600 * 1000 && configRefreshQuick_()) { try { ensureConfig_({ refresh: true }); } catch (e) { /* the saved copy stays in use */ } }
     const s = runDailyScan_('home');
     try { campRefresh_(); } catch (e) { /* the saved campaign totals stay */ }
     const n = (s.newReplies || 0) + (s.newThreads || 0);
@@ -822,13 +895,48 @@ function onUploadNow() {
 // threads, records an observation heartbeat with coverage numbers, and uploads waiting events. If the trigger has not run for over
 // 26 hours, the home card does the scan itself.
 const SCAN_STALE_MS = 26 * 3600 * 1000;
-function getScanState() { try { return JSON.parse(UP.getProperty('scanState') || 'null'); } catch (e) { return null; } }
+/** "Tracking X of Y": the last scan's count, plus conversations it found untracked that have been tracked since. */
+function trackedCount_(scan) {
+  const since = (scan.missing || []).filter(id => UP.getProperty('t_' + id) !== null).length;
+  return Math.min(scan.unionThreadsFound || 0, (scan.registered || 0) + since);
+}
+/**
+ * The last scan's numbers, with "replies to rate" and "new conversations" RE-COUNTED from the ids it found (blob `scanIds`): whatever was
+ * rated, tracked, declined or untracked since is left out, without reading Gmail. So no action has to adjust a count.
+ */
+function getScanState() {
+  let s;
+  try { s = JSON.parse(UP.getProperty('scanState') || 'null'); } catch (e) { return null; }
+  const ids = s ? getBlob('scanIds', null) : null;
+  if (!ids) return s;
+  if (ids.pending) {
+    s.newReplies = ids.pending.filter(p => {
+      const raw = UP.getProperty('t_' + p[0]);
+      if (raw === null) return false;
+      try { return !isLogged(JSON.parse(raw), p[1]); } catch (e) { return false; }
+    }).length;
+  }
+  if (ids.cands) {
+    const declined = new Set(declinedIds_()), cut = UP.getProperty('olderLeft') ? recentCutoff_() : '';
+    const open = ids.cands.filter(c => !declined.has(c[0]) && UP.getProperty('t_' + c[0]) === null);
+    s.newThreads = open.filter(c => c[1] >= cut).length;
+    s.olderThreads = open.length - s.newThreads;
+  }
+  return s;
+}
+/** Replaces one of the id lists behind the home counts with what a click has just read from Gmail anyway. */
+function saveScanIds_(key, value) {
+  const ids = getBlob('scanIds', {});
+  ids[key] = value;
+  putBlob('scanIds', ids);
+}
 function runDailyScan_(source) {
   try { purgeUntracked_(); } catch (e) { /* next check */ }   // before the registry is read: a stale write-back may have restored an untracked conversation
   try { settleDrafts_(); } catch (e) { /* next check */ }
   const map = getThreadMap();
-  const s = cfgLib_().scanSummary(map, declinedIds_(), UP.getProperty('olderLeft') ? recentCutoff_() : null);   // { newThreads, olderThreads, newMessages, newReplies, unionThreadsFound, registered, declined, capped }
+  const s = cfgLib_().scanSummary(map, declinedIds_(), UP.getProperty('olderLeft') ? recentCutoff_() : null, true);   // { newThreads, olderThreads, newMessages, newReplies, unionThreadsFound, registered, declined, capped }
   s.at = new Date().toISOString();
+  if (s.cands) { putBlob('scanIds', { cands: s.cands, pending: s.pending }); delete s.cands; delete s.pending; }
   UP.setProperty('scanState', JSON.stringify(s));
   const open = Object.keys(map).filter(id => !map[id].closed).length;
   try { enqueueEvent(ReplyTrackingLib.buildCoverageHeartbeatEvent(myEmail(), { open: open, unionThreadsFound: s.unionThreadsFound, registered: s.registered, declined: s.declined, capped: s.capped, source: source })); } catch (e) { /* outbox full: the scan still counts */ }
@@ -843,7 +951,9 @@ function refreshInquiryStates_(map, maxMs, merge) {
   const r = cfgLib_().inquiryStates(map || getThreadMap(), maxMs || 12000);
   const prev = getBlob('inqState', null) || {};
   const old = prev.states || {};
-  putBlob('inqState', { at: merge && prev.at ? prev.at : new Date().toISOString(), states: Object.assign(r.partial || merge ? old : {}, r.states), partial: r.partial || (merge && !!prev.partial) });
+  const next = { at: merge && prev.at ? prev.at : new Date().toISOString(), states: Object.assign(r.partial || merge ? old : {}, r.states), partial: r.partial || (merge && !!prev.partial) };
+  if (merge && (!prev.states || prev.needsFull)) next.needsFull = true;   // only some threads so far: "My inquiries" still reads them all once
+  putBlob('inqState', next);
 }
 
 // ---- automatic silence (decided 17 Nov 2026) ----
@@ -864,7 +974,7 @@ function autoSilence_(threadId, entry, d) {
   return rec;
 }
 function autoSilenceAll_(map) {
-  const r = cfgLib_().classifyOpenThreads(map);
+  const r = cfgLib_().classifyOpenThreads(map, null, true);
   r.due.forEach(d => { try { autoSilence_(d.threadId, map[d.threadId], d); } catch (e) { /* next time */ } });
 }
 function dailyScanTrigger() {
@@ -878,10 +988,11 @@ function dailyScanTrigger() {
   try { purgeRejected_(); } catch (e) { /* next day */ }
   try { compactRegistry_(20000); } catch (e) { /* next day */ }
   try { evRun_(EV_RUN_MS); } catch (e) { /* the waiting list stays */ }
+  try { refreshVersionNotices_(); } catch (e) { /* the home card asks itself */ }
 }
 
 // ---- weekly reminder email (decided 18 Nov 2026) ----
-// ONE email to the member themself when the "Needs you" items (replies to rate + new conversations) have waited a week; at most one
+// ONE email to the member themself when the "Needs you" items (replies to rate, new conversations, follow-ups to send) have waited a week; at most one
 // per week. Counts only: no subjects, no email text. UserProperties: `needsSince` (ISO, when the count last went from 0 to more than 0),
 // `reminderSentAt` (ISO), `remindOff` (set = turned off in Settings). Runs only from the daily trigger.
 const GMAIL_URL = 'https://mail.google.com/';
@@ -904,21 +1015,24 @@ function maybeSendReminder_(scan) {
   if (UP.getProperty('remindOff')) return false;
   const replies = (scan.newReplies !== undefined ? scan.newReplies : scan.newMessages) || 0;
   const threads = scan.newThreads || 0;
-  const count = replies + threads;
+  let follows = 0;
+  try { follows = followNow_().length; } catch (e) { /* the other counts still go out */ }
+  const count = replies + threads + follows;
   if (count <= 0) { UP.deleteProperty('needsSince'); return false; }
   const nowIso = new Date().toISOString();
   let since = UP.getProperty('needsSince');
   if (!since) { since = nowIso; UP.setProperty('needsSince', since); }
   if (!reminderDue_(Date.now(), since, UP.getProperty('reminderSentAt'), count)) return false;
-  sendReminder_(replies, threads);
+  sendReminder_(replies, threads, follows);
   UP.setProperty('reminderSentAt', nowIso);
   return true;
 }
 /** Sends the reminder to the member's own address (draft + send: covered by gmail.compose, no gmail.send scope). */
-function sendReminder_(replies, threads) {
+function sendReminder_(replies, threads, follows) {
   const lines = [t('remind.intro'), ''];
   if (replies) lines.push('- ' + (replies === 1 ? t('remind.reply') : t('remind.replies', replies)));
   if (threads) lines.push('- ' + (threads === 1 ? t('remind.conv') : t('remind.convs', threads)));
+  if (follows) lines.push('- ' + (follows === 1 ? t('remind.follow') : t('remind.follows', follows)));
   lines.push('', t('remind.open'), GMAIL_URL, '', t('remind.footer'));
   sendOwnMail_(t('remind.subject'), lines.join('\n'));
 }
@@ -938,7 +1052,7 @@ function sendOwnMail_(subject, body) {
  */
 function installScanTrigger() {
   removeScanTrigger();
-  ScriptApp.newTrigger('lightCheckTrigger').timeBased().everyHours(LIGHT_CHECK_HOURS).create();
+  ScriptApp.newTrigger('lightCheckTrigger').timeBased().everyHours(SYNC_HOURS).create();
 }
 function removeScanTrigger() {   // dailyScanTrigger and flushOutboxTrigger: retired triggers of older versions, removed to free the slot
   ScriptApp.getProjectTriggers().filter(tr => ['dailyScanTrigger', 'lightCheckTrigger', 'flushOutboxTrigger'].includes(tr.getHandlerFunction()))
@@ -952,17 +1066,39 @@ function removeScanTrigger() {   // dailyScanTrigger and flushOutboxTrigger: ret
 // messages in TRACKED threads, the inquiry states of the threads it touched, and the upload of waiting records. No coverage heartbeat,
 // no new-conversation search (the daily scan keeps both). The home card never scans inline any more: a click must stay fast.
 const LIGHT_CHECK_HOURS = 2;   // measured 18 Nov 2026 in the test account: about 1.5 s per run (16 tracked threads), so 2 hours, not 4
-const DAILY_SCAN_DUE_MS = 22 * 3600 * 1000;   // with runs every 2 hours, the full scan comes every 22-24 hours
-/** The member's only trigger: the full daily scan when the last one (trigger or "Check now") is due, otherwise the light check. */
+const DAILY_SCAN_DUE_MS = 22 * 3600 * 1000;   // the full scan comes every 22-24 hours
+// The trigger runs every SYNC_HOURS (1 is Google's minimum for add-ons). Every run syncs with the server; Gmail is checked for new
+// replies only every LIGHT_CHECK_HOURS, so the hourly runs in between add no Gmail reads (owner, 31 Dec 2026).
+const SYNC_HOURS = 1;
+const GMAIL_CHECK_DUE_MS = 90 * 60 * 1000;
+/** The member's only trigger: the full daily scan when due, else the Gmail light check when due, else just the server sync. */
 function lightCheckTrigger() {
+  if (UP.getProperty('scanOff')) return syncRun_(false);
   const s = getScanState();
   if (!s || !s.at || !(Date.now() - Date.parse(s.at) < DAILY_SCAN_DUE_MS)) return dailyScanTrigger();
-  try { ensureConfig_({ refresh: true }); } catch (e) { /* the saved copy stays in use */ }
-  try { lightCheck_(); } catch (e) { /* next run */ }
-  try { campRefresh_(); } catch (e) { /* the saved totals stay */ }
-  try { maybeSendCampaignMail_(); } catch (e) { /* tried again at the next check */ }
+  if (Date.now() - Date.parse(lastCheckAt_(s)) >= GMAIL_CHECK_DUE_MS) {
+    try { ensureConfig_({ refresh: true }); } catch (e) { /* the saved copy stays in use */ }
+    try { lightCheck_(); } catch (e) { /* next run */ }
+    return syncRun_(true, true);
+  }
+  return syncRun_(true);
+}
+/**
+ * Everything a click must not wait for: group settings and campaigns (down), records and uploaded conversations (up), and the
+ * version notice. `checks` = false (the member switched the daily check off): no campaign emails or totals.
+ */
+function syncRun_(checks, configDone) {
+  try { maybeScan_(); } catch (e) { /* replaces an older 2-hour trigger without waiting for a home open */ }
+  try { purgeUntracked_(); } catch (e) { /* next run */ }
+  if (!configDone) { try { ensureConfig_({ refresh: true }); } catch (e) { /* the saved copy stays in use */ } }
+  if (checks) {
+    try { campRefresh_(); } catch (e) { /* the saved totals stay */ }
+    try { maybeSendCampaignMail_(); } catch (e) { /* tried again at the next run */ }
+  }
   try { flushOutbox({ maxMs: 30000 }); } catch (e) { /* events stay queued */ }
+  try { purgeRejected_(); } catch (e) { /* next run */ }
   try { evRun_(EV_RUN_MS); } catch (e) { /* the waiting list stays; next run */ }   // the evidence upload's background pass
+  try { refreshVersionNotices_(); } catch (e) { /* the home card asks itself */ }
 }
 /** Refreshes only "replies to rate" (and the touched threads' states) in scanState; keeps the daily scan's other counts. */
 function lightCheck_() {
@@ -971,7 +1107,8 @@ function lightCheck_() {
   const s = getScanState();
   if (!s) return null;                                  // no daily scan yet: the first full scan comes from the trigger or "Check now"
   const map = getThreadMap();
-  const r = cfgLib_().newReplySummary(map);
+  const r = cfgLib_().newReplySummary(map, true);
+  if (r.pending) saveScanIds_('pending', r.pending);
   s.newReplies = r.newReplies; s.newMessages = r.newMessages; s.lightAt = new Date().toISOString();
   UP.setProperty('scanState', JSON.stringify(s));
   if (r.threadIds.length) {
@@ -987,31 +1124,39 @@ function lastCheckAt_(s) {
   if (!s) return '';
   return [s.at, s.lightAt].filter(Boolean).sort().pop() || '';
 }
-/** Home card: installs the daily trigger once (unless turned off in Settings) and scans inline only if the last scan is stale. */
 /**
- * Home card: installs the check trigger once, unless turned off in Settings. It NEVER scans inline any more (18 Nov 2026): a stale
- * check shows "last checked ..." on the home card, and "Check now" is in the footer. `checkTriggerSet` (23 Nov 2026, one trigger)
- * replaces the older `scanTriggerSet`/`lightTriggerSet`, so an older install is reinstalled once and loses its retired triggers.
+ * Home card: installs the trigger once, for every member (uploads need it also with the daily check off). It NEVER scans inline:
+ * a stale check shows "last checked ..." on the home card, and "Check now" is in the footer. `syncTriggerSet` replaces
+ * `checkTriggerSet`, so an older 2-hour trigger is reinstalled once as the hourly one.
  */
 function maybeScan_() {
-  if (UP.getProperty('scanOff') || UP.getProperty('checkTriggerSet')) return;
-  try { installScanTrigger(); UP.setProperty('checkTriggerSet', new Date().toISOString()); } catch (e) { /* retried next open */ }
+  if (!UP.getProperty('syncTriggerSet')) {
+    try {
+      installScanTrigger(); UP.setProperty('syncTriggerSet', new Date().toISOString());
+      if (outboxCount() && !UP.getProperty('outboxSince')) UP.setProperty('outboxSince', String(Date.now()));
+    } catch (e) { /* retried next open */ }
+    return;
+  }
+  ensureTrigger_();
+}
+/** A record waiting for hours means the trigger is missing (no network here: only the trigger list is read). */
+function ensureTrigger_() {
+  const since = parseInt(UP.getProperty('outboxSince') || '0', 10);
+  if (!since || Date.now() - since <= STUCK_OUTBOX_MS || !outboxCount()) return;
+  try {
+    if (!ScriptApp.getProjectTriggers().some(tr => tr.getHandlerFunction() === 'lightCheckTrigger')) installScanTrigger();
+  } catch (e) { /* retried next open */ }
 }
 /** True when nothing has checked Gmail for a while (triggers off or failing): the home card says so. */
 function checkIsStale_(s) {
   const last = lastCheckAt_(s);
   return !last || Date.now() - Date.parse(last) > SCAN_STALE_MS;
 }
-/** Once the member opens the matching action, its count no longer applies. */
-function clearScanCount_(field) {
-  const s = getScanState();
-  if (s && s[field]) { s[field] = 0; UP.setProperty('scanState', JSON.stringify(s)); }
-}
 
 function onBackToHome() {
   clearSession();
   // popToRoot alone shows Gmail's cached copy of the home card (stale counts); rebuild it.
-  return CardService.newActionResponseBuilder().setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage())).build();
+  return response_().setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage())).build();
 }
 
 /** Any handler error becomes a readable card instead of a blank "something went wrong". */
@@ -1044,8 +1189,9 @@ function candidatesIn_(scope, skipIds) {
 function onReview() {
   try {
     delBlob('triageAI');
-    const recent = candidatesIn_('recent');
-    clearScanCount_('newThreads');
+    const all = candidatesIn_('all'), cut = recentCutoff_();
+    saveScanIds_('cands', all.map(c => [c.threadId, c.date]));
+    const recent = all.filter(c => c.date >= cut);
     if (recent.length) {
       putBlob('triage', { scope: 'recent', list: recent.slice(0, TRIAGE_MAX), total: recent.length, start: 1, newIds: [] });
       return pushTo(buildTriageCard());
@@ -1083,34 +1229,22 @@ function onTriageOlder() {
 function onTriageLeaveOlder() {
   const tr = getBlob('triage', { newIds: [] });
   UP.setProperty('olderLeft', new Date().toISOString());
-  const s = getScanState();
-  if (s) { s.olderThreads = (s.olderThreads || 0) + (s.newThreads || 0); s.newThreads = 0; UP.setProperty('scanState', JSON.stringify(s)); }
   delBlob('triage');
-  return startReview_(tr.newIds || [], (tr.newIds || []).length, false, (tr.later || []).length);
+  return startReview_(tr.newIds || [], (tr.newIds || []).length);
 }
 /** Starts the walk-through over threads with new messages (plus `newIds` just tracked). `push`: push the first card instead of replacing. */
-function startReview_(newIds, added, push, later) {
+function startReview_(newIds, added, push) {
   const map = getThreadMap();
   const ids = cfgLib_().findThreadsWithNewMessages(map);
   newIds.forEach(id => { if (ids.indexOf(id) === -1) ids.push(id); });
-  clearScanCount_('newMessages'); clearScanCount_('newReplies');
   const steps = ids.length ? cfgLib_().buildSteps(ids, map, true) : [];
+  savePending_(steps);
   startSession(steps);
-  UP.setProperty('sessStats', JSON.stringify({ rated: 0, added: added || 0, skipped: 0, auto: [], later: later || 0 }));
+  UP.setProperty('sessStats', JSON.stringify({ rated: 0, added: added || 0, skipped: 0, auto: [] }));
   return push ? pushTo(buildStepCard()) : updateTo(buildStepCard());
 }
-/**
- * A review clears the home card's counts when it starts. When it ends (finished or stopped), what is still open goes back under
- * "Needs you": steps not reached, steps skipped, and conversations left as "Decide later". Otherwise home would say "nothing".
- */
-function restoreLeftovers_() {
-  const sess = loadSession(), st = sessStats_(), s = getScanState();
-  if (!s) return;
-  const open = (sess.queue || []).slice(sess.index || 0).filter(x => x.type === 'reply' || x.type === 'other').length;
-  s.newReplies = (s.newReplies || 0) + open + (st.skipped || 0);
-  s.newThreads = Math.max(s.newThreads || 0, st.later || 0);
-  UP.setProperty('scanState', JSON.stringify(s));
-}
+/** The walk-through has just read every unlogged message, so what it asks about is what is waiting. */
+function savePending_(steps) { saveScanIds_('pending', steps.filter(x => x.type === 'reply').map(x => [x.threadId, x.msgId])); }
 function sessStats_() { try { return JSON.parse(UP.getProperty('sessStats') || 'null') || { rated: 0, added: 0, skipped: 0, auto: [] }; } catch (e) { return { rated: 0, added: 0, skipped: 0, auto: [] }; } }
 function bumpStat_(field, value) {
   const s = sessStats_();
@@ -1150,7 +1284,7 @@ function buildTriageCard() {
     const gist = sug && sug.gist ? ui('✦ ') + userText(esc(sug.gist)) : snippets[c.threadId] ? userText(esc('“' + snippets[c.threadId] + '”')) : '';
     const d = row_({ text: '<b>' + userText(esc(c.subject || t('lbl.noSubject'))) + '</b>',
       bottom: ui(fmtDate(c.date)) + (gist ? ' · ' + gist : ''), endIcon: 'open_in_new' });
-    d.setOpenLink(CardService.newOpenLink().setUrl('https://mail.google.com/mail/?authuser=' + encodeURIComponent(me) + '#all/' + c.threadId));
+    d.setOpenLink(CardService.newOpenLink().setUrl(gmailThreadUrl_(me, c.threadId)));
     s.addWidget(d);
     // Gemini's topic comes PRE-SELECTED (the member confirms or changes it); the field's title says it is a suggestion.
     const pick = sug ? (sug.notInquiry ? TRIAGE_NO : sug.topic) : '';
@@ -1206,12 +1340,6 @@ function saveTriagePage_(e) {
   }
   on.forEach(x => trackThread_(x.id, x.topic, null, bases[x.id]));
   if (off.length) addDeclined_(off);
-  if (tr.scope === 'search') {      // tracked or declined from search: they no longer wait as home's "new conversations" (IMA ones only)
-    const decided = on.map(x => x.id).concat(off);
-    const n = tr.list.filter(c => c.recipients && decided.indexOf(c.threadId) !== -1).length;
-    const st = getScanState();
-    if (n && st && st.newThreads) { st.newThreads = Math.max(0, st.newThreads - n); UP.setProperty('scanState', JSON.stringify(st)); }
-  }
   tr.newIds = (tr.newIds || []).concat(on.map(x => x.id));
   tr.later = (tr.later || []).concat(later);            // kept out of the next pages of THIS review only
   tr.start = (tr.start || 1) + tr.list.length;
@@ -1231,7 +1359,7 @@ function onTriageSave(e) {
         return updateTo(buildTriageCard());
       }
       delBlob('triage');
-      return startReview_(tr.newIds, tr.newIds.length, false, 0);
+      return startReview_(tr.newIds, tr.newIds.length);
     }
     const left = candidatesIn_(tr.scope || 'recent', tr.later);
     if (left.length) {
@@ -1245,7 +1373,7 @@ function onTriageSave(e) {
       if (older) { putBlob('triage', { scope: 'older', list: [], total: older, start: 1, newIds: tr.newIds }); return updateTo(buildOlderChoiceCard_(older)); }
     }
     delBlob('triage');
-    return startReview_(tr.newIds, tr.newIds.length, false, (tr.later || []).length);
+    return startReview_(tr.newIds, tr.newIds.length);
   } catch (err) { return pushTo(buildErrorCard(err)); }
 }
 /** "Finish later": saves this page and goes home; the rest stays under "Needs you" (not declined). */
@@ -1256,9 +1384,7 @@ function onTriageLater(e) {
     delBlob('triage');
     if (r.tr.scope === 'search') return noteAndUpdate(t('saved'), onHomepage());   // search results: nothing to count for later
     const left = candidatesIn_(UP.getProperty('olderLeft') ? 'recent' : 'all').length;
-    const s = getScanState();
-    if (s) { s.newThreads = left; UP.setProperty('scanState', JSON.stringify(s)); }
-    return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(ui(t('triage.laterDone', left))))
+    return response_().setNotification(CardService.newNotification().setText(ui(t('triage.laterDone', left))))
       .setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage())).build();
   } catch (err) { return pushTo(buildErrorCard(err)); }
 }
@@ -1270,6 +1396,7 @@ function stepPosition_(queue, index) {
   return { pos: Math.min(pos, total), total: total };
 }
 function onSkipStep(e) {
+  noteOpenMail_(e);
   const sess = loadSession();
   if (String(sess.index) !== e.parameters.si) return updateTo(buildStepCard());
   bumpStat_('skipped');
@@ -1277,10 +1404,9 @@ function onSkipStep(e) {
   return noteAndUpdate(t('step.skipped'), buildStepCard());
 }
 function onStopReview() {
-  if (!UP.getProperty('sessReturn')) restoreLeftovers_();
   UP.deleteProperty('sessReturn'); UP.deleteProperty('sessStats');
   clearSession();
-  return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(ui(t('step.stopped'))))
+  return response_().setNotification(CardService.newNotification().setText(ui(t('step.stopped'))))
     .setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage())).build();
 }
 
@@ -1339,7 +1465,6 @@ function onDismissProfileFin() { UP.setProperty('profileAsked', new Date().toISO
 // ======================= DISCOVERY =======================
 function onScanAuto() {
   const candidates = cfgLib_().searchAutoCandidates(Object.keys(getThreadMap()));
-  clearScanCount_('newThreads');
   return pushTo(buildCandidatesCard(candidates, t('scan.foundTitle'), true));
 }
 
@@ -1443,9 +1568,7 @@ function buildStepCardInner() {
 
   if (index >= queue.length) {
     const back = UP.getProperty('sessReturn');       // a single correction from the thread card returns there
-    if (!back) restoreLeftovers_();                  // skipped / "decide later" stay under "Needs you"
     clearSession();
-    if (inlineUploadAllowed()) { try { flushOutbox({ maxMs: 15000 }); } catch (e) { /* stays queued */ } }   // best effort, only if uploads have been fast
     if (back) {
       UP.deleteProperty('sessReturn');
       // A reply that arrived after the last refresh leaves this thread's cached state stale ("still waiting for the IMA"). Re-read only
@@ -1455,7 +1578,9 @@ function buildStepCardInner() {
         const known = ((getBlob('inqState', null) || {}).states || {})[back], m = getThreadMap()[back];
         if (m && !(known && queue.every(x => x.threadId !== back || x.type !== 'reply' || x.msgId === known.lastUnionMsgId))) refreshInquiryStates_({ [back]: m }, 5000, true);
       } catch (e) { /* the next check refreshes it */ }
-      return buildThreadCard(back);
+      const threadCard = buildThreadCard(back);
+      _fromThread = true;
+      return threadCard;
     }
     const st = sessStats_();
     st.auto = st.auto.concat(getBlob('autoNew', []).filter(a => !st.auto.some(x => x.threadId === a.threadId)));   // also what the daily check recorded
@@ -1638,6 +1763,7 @@ function buildReplyStepCard(step, si) {
 function tagLabel_(tag) { return t('tag.' + tag); }
 
 function onTagReply(e) {
+  noteOpenMail_(e);
   const p = e.parameters;
   const sess = loadSession();
   if (String(sess.index) !== p.si) return updateTo(buildStepCard()); // stale double-tap: already handled
@@ -1671,10 +1797,12 @@ function onTagReply(e) {
 function correctRating_(entry, threadId, msgId, newTag) {
   const key = outboxKey(myEmail() + '|reply:' + msgId);
   const lock = LockService.getUserLock();
-  lock.waitLock(10000);
+  // An upload can hold the lock for longer than a click may wait. Then the queued row is left alone (it may be on its way) and a
+  // correction row is queued: whether the old value reaches the log before or after it, the correction wins.
+  const locked = lock.tryLock(5000);
   try {
     UP.refresh();   // a flush may have removed the key since this execution first read the properties
-    const queued = UP.getProperty(key);
+    const queued = locked && UP.getProperty(key);
     if (queued) {
       const ev = JSON.parse(queued);
       ev.finalTag = newTag;
@@ -1682,12 +1810,13 @@ function correctRating_(entry, threadId, msgId, newTag) {
     } else {
       enqueueEvent(ReplyTrackingLib.buildCorrectionEvent(msgId, threadId, newTag, myEmail(), entry, cfgLib_().getRubric()));
     }
-  } finally { lock.releaseLock(); }
+  } finally { if (locked) lock.releaseLock(); }
   (entry.tags = entry.tags || {})[msgId] = newTag;
   saveThread(threadId, entry);
 }
 /** "Change" on a rated reply in the thread card: the reply card again (no Gemini, no Skip), then back to the thread card. */
 function onChangeRating(e) {
+  noteOpenMail_(e);
   try {
     const p = e.parameters;
     startSession([{ type: 'reply', threadId: p.threadId, msgId: p.msgId, correction: true }]);
@@ -1697,6 +1826,7 @@ function onChangeRating(e) {
 }
 /** "Rate the reply" for a reply that was never rated (from the thread card). */
 function onRateOne(e) {
+  noteOpenMail_(e);
   try {
     const p = e.parameters;
     const steps = cfgLib_().buildSteps([p.threadId], getThreadMap(), false).filter(s => s.type === 'reply' || s.type === 'other' || s.type === 'sent');
@@ -1768,6 +1898,7 @@ function buildOtherStepCard(step, si) {
   return builder.build();
 }
 function onOtherAsReply(e) {
+  noteOpenMail_(e);
   const p = e.parameters;
   const sess = loadSession();
   if (String(sess.index) !== p.si) return updateTo(buildStepCard());
@@ -1776,6 +1907,7 @@ function onOtherAsReply(e) {
   return updateTo(buildStepCard());
 }
 function onIgnoreOther(e) {
+  noteOpenMail_(e);
   const p = e.parameters;
   const sess = loadSession();
   if (String(sess.index) !== p.si) return updateTo(buildStepCard());
@@ -1790,9 +1922,8 @@ function onCheckRepliesLive() {
   try {
     const map = getThreadMap();
     const ids = cfgLib_().findThreadsWithNewMessages(map);
-    clearScanCount_('newMessages');
-    if (!ids.length) return note(t('replies.none'));
-    const steps = cfgLib_().buildSteps(ids, map, true);
+    const steps = ids.length ? cfgLib_().buildSteps(ids, map, true) : [];
+    savePending_(steps);
     if (!steps.length) return note(t('replies.none'));
     startSession(steps);
     return pushTo(buildStepCard());
@@ -1965,7 +2096,7 @@ const INQ_ROWS = 30;
 /** Every tracked inquiry, grouped by whose move it is. Reads the cached states (daily check / "Check now"); computes them if missing. */
 function onInquiries() {
   try {
-    if (!getBlob('inqState', null)) refreshInquiryStates_(null, 15000);
+    if ((getBlob('inqState', null) || { needsFull: true }).needsFull) refreshInquiryStates_(null, 15000);
     return pushTo(buildInquiriesCard());
   } catch (err) { return pushTo(buildErrorCard(err)); }
 }
@@ -1976,7 +2107,7 @@ function buildInquiriesCard() {
   const scan = getScanState();
   const builder = CardService.newCardBuilder();
   const ids = Object.keys(map);
-  builder.setHeader(header(t('inq.title'), ui(scan && scan.unionThreadsFound ? t('inq.sub', scan.registered || ids.length, scan.unionThreadsFound) : t('inq.subN', ids.length))));
+  builder.setHeader(header(t('inq.title'), ui(scan && scan.unionThreadsFound ? t('inq.sub', trackedCount_(scan), scan.unionThreadsFound) : t('inq.subN', ids.length))));
   addMenu_(builder);
   const you = [], ima = [], ignored = [], closed = [];
   ids.forEach(id => {
@@ -2041,13 +2172,17 @@ function buildInquiriesCard() {
 }
 
 /** One inquiry: what happened (timeline with ratings), how long it took, and the next step. Also the card beside an open tracked email. */
-function onThread(e) { try { return pushTo(buildThreadCard(e.parameters.threadId)); } catch (err) { return pushTo(buildErrorCard(err)); } }
+function onThread(e) { noteOpenMail_(e); try { UP.setProperty('thrFrom', e.parameters.from || 'inq'); return pushTo(buildThreadCard(e.parameters.threadId)); } catch (err) { return pushTo(buildErrorCard(err)); } }
 function buildThreadCard(threadId) {
   const entry = hydrate_(threadId, getThreadMap()[threadId]);
   const tl = cfgLib_().getThreadTimeline(threadId);
+  if (tl && entry) { try { noteThreadSeen_(threadId, tl, entry); } catch (e) { /* the card matters more */ } }
   const builder = CardService.newCardBuilder();
   if (!tl) { builder.setHeader(header(t('err.title'))); builder.addSection(CardService.newCardSection().addWidget(para(t('err.notRegistered')))); return builder.build(); }
   builder.setHeader(headerUser_(tl.subject || t('lbl.noSubject'), entry ? ui(t('thr.tracked', userText(entry.topic || ''))) : ''));
+  if (entry) builder.addSection(CardService.newCardSection().addWidget(row_({
+    icon: 'label', top: ui(t('topic.field')), text: userText(esc(entry.topic || '')), button: button(t('btn.change'), 'onChangeTopic', { threadId: threadId })
+  })));
   const s = CardService.newCardSection().setHeader(ui(t('thr.timeline')));
   let firstSent = true, lastReplyUnrated = null;
   tl.items.forEach(it => {
@@ -2082,11 +2217,56 @@ function buildThreadCard(threadId) {
 
   const det = CardService.newCardSection().setHeader(ui(t('thr.details'))).setCollapsible(true).setNumUncollapsibleWidgets(0);
   if (entry) det.addWidget(para(t('thr.detailsText', esc(entry.topic || ''), esc(entry.recipients || ''))));
-  const openGmail = CardService.newTextButton().setText(ui(t('thr.openGmail'))).setOpenLink(CardService.newOpenLink().setUrl('https://mail.google.com/mail/#all/' + threadId));
+  // No "Open in Gmail" for the conversation already open beside the panel: Gmail would only open a second copy in a new tab.
+  const openGmail = openThreadId_() === threadId ? null
+    : CardService.newTextButton().setText(ui(t('thr.openGmail'))).setOpenLink(CardService.newOpenLink().setUrl(gmailThreadUrl_(myEmail(), threadId)));
   // "Stop tracking" lives here, folded and outlined like "Open in Gmail": never on the home card, never under "Next step" (owner, 10 Dec 2026)
-  det.addWidget(entry ? buttonPair(openGmail, button(t('thr.untrack'), 'onUntrackAsk', { threadId: threadId })) : openGmail);
-  builder.addSection(det);
+  const untrack = entry ? button(t('thr.untrack'), 'onUntrackAsk', { threadId: threadId }) : null;
+  if (openGmail && untrack) det.addWidget(buttonPair(openGmail, untrack));
+  else if (openGmail || untrack) det.addWidget(openGmail || untrack);
+  if (entry || openGmail) builder.addSection(det);   // CardService rejects an empty section
   return builder.build();
+}
+// ---- change a conversation's topic ----
+function onChangeTopic(e) {
+  try {
+    const id = e.parameters.threadId, entry = getThreadMap()[id];
+    if (!entry) return note(t('err.notRegistered'));
+    const builder = CardService.newCardBuilder();
+    builder.setHeader(header(t('chtopic.title'), userText(entry.subject || t('lbl.noSubject'))));
+    const known = cfgLib_().getTopics().indexOf(entry.topic) !== -1;   // a retired topic: nothing pre-selected
+    builder.addSection(CardService.newCardSection().addWidget(topicDropdown_('topic', known ? entry.topic : null)).addWidget(para('<i>' + t('chtopic.note') + '</i>')));
+    footer_(builder, button(t('chtopic.save'), 'onChangeTopicSave', { threadId: id }), button(t('chtopic.back'), 'onBackToDraft'));   // onBackToDraft = popCard
+    return pushTo(builder.build());
+  } catch (err) { return pushTo(buildErrorCard(err)); }
+}
+function onChangeTopicSave(e) {
+  noteOpenMail_(e);
+  try {
+    const id = e.parameters.threadId, entry = getThreadMap()[id];
+    if (!entry) return note(t('err.notRegistered'));
+    const topic = formValue(e, 'topic');
+    if (!topic) return note(t('topic.pick'));
+    if (topic === entry.topic) return note(t('chtopic.same'));
+    enqueueEvent(ReplyTrackingLib.buildTopicEvent(id, myEmail(), topic, entry.topic));   // may throw (outbox full): nothing has been changed yet
+    setTopic_(id, entry, topic);
+    _fromThread = true;
+    return noteAndUpdate(t('chtopic.done'), buildThreadCard(id));
+  } catch (err) { return pushTo(buildErrorCard(err)); }
+}
+/** The registry entry and the cached state of the conversation take the topic. */
+function setTopic_(id, entry, topic) {
+  entry.topic = topic;
+  saveThread(id, entry);
+  const cache = getBlob('inqState', null);
+  if (cache && cache.states && cache.states[id]) { cache.states[id].topic = topic; putBlob('inqState', cache); }
+}
+/** The log refused a topic change: back to the topic it named as replaced, unless the member has changed it again since. */
+function topicRefused_(ev) {
+  try {
+    const entry = getThreadMap()[ev.threadId];
+    if (entry && entry.topic === ev.topic && ev.value) setTopic_(ev.threadId, entry, ev.value);
+  } catch (err) { /* the refused record is still shown in the upload status */ }
 }
 /** "Stop tracking": the confirmation card (nothing is changed until the member confirms). */
 function onUntrackAsk(e) {
@@ -2162,8 +2342,8 @@ function onUntrackConfirm(e) {
     addDeclined_([id]);
     UP.deleteProperty('t_' + id);
     UP.deleteProperty('ev_' + id);
-    // shortcut: home's `scanState.newReplies` may still count this conversation's unrated reply until the next check recounts; the conversation
-    // itself is gone from the registry, "My inquiries" and the review. Recount from the registry here if members notice.
+    const sc = getScanState();
+    if (sc && sc.missing && sc.registered > 0 && sc.missing.indexOf(id) === -1) { sc.registered--; sc.missing.push(id); UP.setProperty('scanState', JSON.stringify(sc)); }
     untrackCleanup_(id);
     const c = entry.campaignId ? campMap_() : null;
     if (c && c[entry.campaignId] && (!c[entry.campaignId].threadId || c[entry.campaignId].threadId === id)) {   // the campaign counts as not sent again; the `join` row stays
@@ -2175,11 +2355,12 @@ function onUntrackConfirm(e) {
 }
 /** popToRoot and a rebuilt home card (popToRoot alone shows Gmail's cached copy), with a notification when `text` is given. */
 function onBackToHomeAfter_(text) {
-  const b = CardService.newActionResponseBuilder().setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage()));
+  const b = response_().setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage()));
   if (text) b.setNotification(CardService.newNotification().setText(ui(text)));
   return b.build();
 }
 function onResolveThread(e) {
+  noteOpenMail_(e);
   try {
     const id = e.parameters.threadId;
     const entry = getThreadMap()[id];
@@ -2188,6 +2369,7 @@ function onResolveThread(e) {
       entry.closed = true;
       saveThread(id, entry);
     }
+    _fromThread = true;
     return noteAndUpdate(t('fin.markedResolved'), buildThreadCard(id));
   } catch (err) { return note(String(err.message || err)); }
 }
@@ -2291,7 +2473,8 @@ function onCampaignJoin(e) {
     map[c.id] = { joinedAt: new Date().toISOString() };
     putBlob('camp', map);
   }
-  return pushTo(campaignInquiryCard_(c));
+  return response_()
+    .setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage()).pushCard(campaignInquiryCard_(c))).build();
 }
 function onCampaignWrite(e) {
   const c = campaignById_(e.parameters.id);
@@ -2300,7 +2483,7 @@ function onCampaignWrite(e) {
 function onCampaignDecline(e) {
   const map = campMap_();
   if (!map[e.parameters.id]) { map[e.parameters.id] = { declined: true, at: new Date().toISOString() }; putBlob('camp', map); }
-  return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(ui(t('camp.declined'))))
+  return response_().setNotification(CardService.newNotification().setText(ui(t('camp.declined'))))
     .setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage())).build();
 }
 /** The member's first sent message of a campaign: remembers it so the home row says "sent". */
@@ -2424,19 +2607,46 @@ function campBannerSection_() {
   withText.forEach(i => section.addWidget(contentPara('<b>' + esc(campTitle_(i.m.campaignId)) + '</b><br>' + nl2br(esc(i.text)))));
   return section;
 }
-/** Pure. Open campaign conversations whose last message is the member's and `threshold` days old: [{threadId, campaignId, days}], longest first. */
-function campSilent_(map, states, nowMs, threshold) {
-  return Object.keys(map).filter(id => map[id].campaignId && !map[id].closed && states[id] && states[id].lastMine && Date.parse(states[id].last))
-    .map(id => ({ threadId: id, campaignId: map[id].campaignId, days: Math.floor((nowMs - Date.parse(states[id].last)) / 86400000) }))
-    .filter(x => x.days >= threshold).sort((a, b) => b.days - a.days);
+// ---- follow-up prompt under "Needs you" (owner, 28 Dec 2026): every inquiry, campaign or not, is offered ONCE. Blob `followOffered` =
+// { <threadId>: <date of the unanswered message it is offered for> | '' (the member hid it) }. Once a newer message arrives (the
+// follow-up, or a reply), that date no longer matches and the conversation is never offered again.
+const FOLLOW_ROWS = 3;
+/** Pure. Open inquiries to offer: the member's message is last, `threshold` days old but not yet folded as ignored (IGNORED_FOLD_DAYS),
+ *  not offered before or hidden, and the latest reply was not rated helpful (then "thanks" may be what went unanswered). Longest first. */
+function followDue_(map, states, offered, nowMs, threshold) {
+  return Object.keys(map).map(id => {
+    const e = map[id], s = states[id];
+    if (e.closed || !s || !s.lastMine || !Date.parse(s.last)) return null;
+    if (offered[id] !== undefined && offered[id] !== s.last) return null;
+    if (s.lastUnionMsgId && e.tags && e.tags[s.lastUnionMsgId] === 'helpful') return null;
+    const days = Math.floor((nowMs - Date.parse(s.last)) / 86400000);
+    if (days < threshold || days >= IGNORED_FOLD_DAYS) return null;
+    return { threadId: id, campaignId: e.campaignId || '', subject: e.subject || s.subject || '', days: days, last: s.last };
+  }).filter(Boolean).sort((a, b) => b.days - a.days || (a.threadId < b.threadId ? -1 : 1));
 }
-/** "Needs you" follow-up rows from the cached inquiry states (no Gmail reads, no network): at most 3. */
-function campFollowRows_() {
-  const map = getThreadMap();
-  if (!Object.keys(map).some(id => map[id].campaignId)) return [];
+/** From the cached inquiry states (no Gmail reads, no network). */
+function followNow_() {
   const states = (getBlob('inqState', null) || {}).states || {};
-  return campSilent_(map, states, Date.now(), ReplyTrackingLib.getSilenceThresholdDays()).slice(0, 3)
-    .map(x => Object.assign(x, { title: campTitle_(x.campaignId, map[x.threadId].subject) }));
+  return followDue_(getThreadMap(), states, getBlob('followOffered', {}), Date.now(), ReplyTrackingLib.getSilenceThresholdDays());
+}
+/** Home rows, at most FOLLOW_ROWS; what is shown is remembered, so it is offered for this silence only. */
+function followRows_() {
+  const rows = followNow_().slice(0, FOLLOW_ROWS);
+  const offered = getBlob('followOffered', {});
+  if (rows.some(x => offered[x.threadId] === undefined)) {
+    const map = getThreadMap(), next = {};
+    Object.keys(offered).forEach(id => { if (map[id]) next[id] = offered[id]; });   // forget conversations no longer tracked
+    rows.forEach(x => { next[x.threadId] = x.last; });
+    putBlob('followOffered', next);
+  }
+  return rows.map(x => Object.assign(x, { title: x.campaignId ? campTitle_(x.campaignId, x.subject) : x.subject }));
+}
+/** "Hide" on a follow-up row: not offered again. */
+function onHideFollow(e) {
+  const offered = getBlob('followOffered', {});
+  offered[e.parameters.threadId] = '';
+  putBlob('followOffered', offered);
+  return noteAndUpdate(t('follow.hidden'), onHomepage());
 }
 /** What the draft card now offers: its hash and who wrote it (Gemini or the template/campaign text), for `textOrigin` when it is sent. */
 function setOffered_(session, d) {
@@ -2449,16 +2659,26 @@ function setOffered_(session, d) {
 // Gmail calls this when the member opens an email while the side panel is open. A tracked conversation shows its thread card (rate a new
 // reply right there); an untracked conversation with the IMA offers "Track this conversation"; anything else shows the home card.
 // Needs gmail.addons.current.message.metadata in the manifest (added before launch, so no member has to re-approve later).
+let _openMail = null;   // per execution: the email Gmail says is open beside the panel (the event's `gmail` part)
+function noteOpenMail_(e) { if (e && e.gmail) _openMail = e.gmail; }
+/** The registry's ID of the thread open beside the panel, or null. */
+function openThreadId_() {
+  const g = _openMail || {};
+  // The IDs in the event are not always in the form the registry uses (keys come from GmailApp's getId()), so ask GmailApp for its own.
+  if (g.messageId) { try { return GmailApp.getMessageById(g.messageId).getThread().getId(); } catch (err) { /* fall back to threadId */ } }
+  if (g.threadId) { try { return GmailApp.getThreadById(g.threadId).getId(); } catch (err) { return g.threadId; } }
+  return null;
+}
+/** A link to a conversation in THIS member's mailbox: without `authuser`, a browser signed in to several accounts may open another one. */
+function gmailUrl_(me, view) { return 'https://mail.google.com/mail/?authuser=' + encodeURIComponent(me) + '#' + view; }
+function gmailThreadUrl_(me, threadId) { return gmailUrl_(me, 'all/' + threadId); }
 function onGmailMessage(e) {
   noteLocale_(e);
+  noteOpenMail_(e);
   try {
-    const g = (e && e.gmail) || {};
-    // The IDs in the event are not always in the form the registry uses (keys come from GmailApp's getId()), so ask GmailApp for its own.
-    let threadId = null;
-    if (g.messageId) { try { threadId = GmailApp.getMessageById(g.messageId).getThread().getId(); } catch (err) { /* fall back to threadId */ } }
-    if (!threadId && g.threadId) { try { threadId = GmailApp.getThreadById(g.threadId).getId(); } catch (err) { threadId = g.threadId; } }
+    const threadId = openThreadId_();
     if (!threadId) return onHomepage();
-    if (getThreadMap()[threadId]) return buildThreadCard(threadId);
+    if (getThreadMap()[threadId]) { UP.setProperty('thrFrom', 'ctx'); return buildThreadCard(threadId); }
     const info = cfgLib_().getConversationInfo(threadId);
     // Untracked or declined conversations are checked BEFORE the IMA test: the way back is to open the email (UNTRACK.md section 6).
     if (info && untrackedIds_().indexOf(threadId) !== -1) return buildTrackCard_(threadId, info, 'untracked');
@@ -2480,14 +2700,13 @@ function buildTrackCard_(threadId, info, declinedNote) {
   return builder.build();
 }
 function onCtxTrack(e) {
+  noteOpenMail_(e);
   try {
     const id = e.parameters.threadId;
     const topic = formValue(e, 'topic');
     if (!topic) return note(t('topic.pick'));
-    const wasDeclined = declinedIds_().indexOf(id) !== -1, wasUntracked = untrackedIds_().indexOf(id) !== -1;
+    const wasUntracked = untrackedIds_().indexOf(id) !== -1;
     if (!trackThread_(id, topic)) return note(t('untrack.offline'));   // untracked, and its earlier entry could not be fetched: nothing changed
-    const st = getScanState();                         // it was one of home's "new conversations" (unless it had been declined)
-    if (st && st.newThreads && !wasDeclined) { st.newThreads--; UP.setProperty('scanState', JSON.stringify(st)); }
     return noteAndUpdate(t(wasUntracked ? 'ctx.retracked' : 'ctx.tracked'), buildThreadCard(id));
   } catch (err) { return pushTo(buildErrorCard(err)); }
 }
@@ -2509,19 +2728,22 @@ function clearComposeSession() { delBlob('composeSession'); }
 // examples of their writing. Only IDs are stored; the library reads the texts at rewrite time and sends them to Gemini with the member's key.
 function styleOn_() { return UP.getProperty('styleOn') === '1'; }
 function savedStyleIds_() { try { const a = JSON.parse(UP.getProperty('styleIds') || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
-/** The member's chosen style emails, or (until they choose) their own newest messages in tracked threads. */
-function styleIdsForUse_() {
-  const saved = savedStyleIds_();
-  if (saved.length) return saved;
-  try { return ReplyTrackingLib.suggestStyleIds(Object.keys(getThreadMap())); } catch (e) { return []; }
+/**
+ * Consent (owner, 24 Dec 2026): emails are used as style examples only after the member approved them on the chooser ("Approve and use").
+ * A saved, non-empty selection is that approval. No saved selection (also: everything unticked) = nothing is picked or sent.
+ */
+function styleIdsForUse_() { return savedStyleIds_(); }
+/** What the chooser shows pre-ticked before the first approval: the member's own newest messages in tracked threads. Shown, never sent. */
+function suggestedStyleIds_() {
+  try { return ReplyTrackingLib.recentStyleIds(Object.keys(getThreadMap())); } catch (e) { return []; }
 }
 /** The toggle on the first compose card (only when a Gemini key is set). A one-item checkbox: checkboxes are verified in Gmail, switches are not yet. */
 function addStyleToggle_(section, on) {
   if (!myApiKey()) return;
-  const n = savedStyleIds_().length;
   section.addWidget(CardService.newSelectionInput().setType(CardService.SelectionInputType.CHECK_BOX).setFieldName('ownStyle')
     .addItem(ui(t('style.toggle')), '1', on === undefined ? styleOn_() : on));
-  section.addWidget(para('<i>' + (n ? t('style.hintChosen', n) : t('style.hintAuto')) + '</i>'));
+  // No count here: this card stays in the back stack, so approving emails on a later card must not leave it out of date.
+  section.addWidget(para('<i>' + t('style.hintToggle') + '</i>'));
 }
 /**
  * Fills the draft "in my own style" when the member ticked the toggle. Returns { subject, body, note }: the template unchanged (with a
@@ -2550,18 +2772,6 @@ function styleDraft_(session, draft) {
 function refineWarningText_(draft) {
   const w = draft.warnings || [];
   return (w.indexOf('placeholder') !== -1 ? ' ' + t('compose.warnPlaceholder') : '') + (w.indexOf('over_150_words') !== -1 ? ' ' + t('compose.warnLong') : '');
-}
-
-function onComposeHome() {
-  const builder = CardService.newCardBuilder();
-  builder.setHeader(header(t('home.compose')));
-  const section = CardService.newCardSection();
-  section.addWidget(button(t('compose.new'), 'onComposeNewStart'));
-  const open = Object.values(getThreadMap()).filter(v => !v.closed);
-  if (open.length) section.addWidget(button(t('compose.followup'), 'onComposeFollowupStart'));
-  else section.addWidget(para('<i>' + t('compose.noOpen') + '</i>'));
-  builder.addSection(section);
-  return pushTo(builder.build());
 }
 
 function onComposeNewStart() { return pushTo(buildNewInquiryCard_(null)); }
@@ -2705,35 +2915,6 @@ function readStyleToggle_(e) {
   return on;
 }
 
-function onComposeFollowupStart() {
-  const builder = CardService.newCardBuilder();
-  builder.setHeader(header(t('compose.followTitle')));
-  const section = CardService.newCardSection();
-  const dropdown = CardService.newSelectionInput().setType(CardService.SelectionInputType.DROPDOWN).setFieldName('threadId').setTitle(ui(t('compose.openInquiry')));
-  const map = getThreadMap();
-  // Plain-text items (no escaping). Subject first, so similar threads can be told apart; older registry entries have no subject.
-  Object.keys(map).filter(id => !map[id].closed).forEach(id => {
-    const e = map[id];
-    dropdown.addItem((e.subject ? e.subject + ' · ' : '') + (e.recipients || t('compose.noUnionRecipients')) + ' — ' + e.topic, id, false);
-  });
-  section.addWidget(dropdown);
-  addStyleToggle_(section);
-  builder.addSection(section);
-  footer_(builder, button(t('btn.next'), 'onComposeFollowupNext'));
-  return pushTo(builder.build());
-}
-
-function onComposeFollowupNext(e) {
-  const threadId = formValue(e, 'threadId');
-  const entry = threadId && getThreadMap()[threadId];
-  if (!entry) return note(t('compose.pickInquiry'));
-  const session = { mode: 'followup', threadId, recipients: entry.recipients, ownStyle: readStyleToggle_(e) };
-  saveComposeSession(session);
-  const d = styleDraft_(session, followupDraft_(entry, threadId));
-  setOffered_(session, d);
-  return pushTo(buildDraftCard(d.subject, d.body, d.note));
-}
-
 function buildDraftCard(subject, body, statusNote) {
   const s = loadComposeSession();
   const builder = CardService.newCardBuilder();
@@ -2757,7 +2938,10 @@ function buildDraftCard(subject, body, statusNote) {
   }
   section.addWidget(CardService.newTextInput().setFieldName('body').setTitle(ui(t('compose.body'))).setMultiline(true).setValue(body || ''));
   section.addWidget(CardService.newTextInput().setFieldName('instr').setTitle(ui(t('compose.instr'))).setMultiline(true));
-  section.addWidget(button(!myApiKey() ? t('compose.refineOff') : s.ownStyle ? t('style.rewriteBtn') : t('compose.refine'), 'onRefineDraft'));
+  const approved = savedStyleIds_().length;
+  if (myApiKey() && s.ownStyle && !approved) section.addWidget(button(t('style.chooseBtn'), 'onStyleFromDraft'));
+  section.addWidget(button(!myApiKey() ? t('compose.refineOff') : s.ownStyle && approved ? t('style.rewriteBtn') : t('compose.refine'), 'onRefineDraft'));
+  if (myApiKey() && s.ownStyle && approved) section.addWidget(para('<i>' + t('style.hintChosen', approved) + '</i>'));
   if (s.mode === 'new') section.addWidget(para('<i>' + t('compose.gmailHint') + '</i>'));
   builder.addSection(section);
   if (s.mode === 'new') {
@@ -2822,6 +3006,7 @@ function settleDrafts_() {
     try {
       const threadId = m.getThread().getId();
       let entry = getThreadMap()[threadId];
+      if (!entry && !cfgLib_().unionAddressesForMessage(m).length) return;   // redirected in Gmail to someone else: not an inquiry, forgotten
       if (!entry) {                                            // a new conversation: tracked through the one registration helper
         const fresh = cfgLib_().buildThreadRegistration(threadId, p.topic);
         if (p.campaignId) fresh.campaignId = p.campaignId;
@@ -2838,6 +3023,7 @@ function settleDrafts_() {
         if (p.campaignId) campMarkSent_(p.campaignId, threadId);
       }
       saveThread(threadId, entry);
+      refreshTracked_(threadId, entry);
       tracked++;
     } catch (err) { keep.push(p); }                            // try again next time
   });
@@ -2861,20 +3047,22 @@ function sentLike_(p) {
 function pendingDraftCount_() { return getBlob('pendDrafts', []).length; }
 
 function onRefineDraft(e) {
-  const subject = formValue(e, 'subject');
-  const body = formValue(e, 'body');
+  return updateTo(refinedDraftCard_(formValue(e, 'subject'), formValue(e, 'body'), formValue(e, 'instr')));
+}
+/** The draft card after a Gemini rewrite of what it held (the template stays, with a note, when Gemini cannot). */
+function refinedDraftCard_(subject, body, instr) {
   const apiKey = myApiKey();
-  if (!apiKey) return updateTo(buildDraftCard(subject, body, t('compose.aiOff')));
+  if (!apiKey) return buildDraftCard(subject, body, t('compose.aiOff'));
   const s = loadComposeSession();
   try {
     const styleIds = s.ownStyle ? styleIdsForUse_() : [];
-    const draft = ReplyTrackingLib.refineWithGemini(Object.assign({}, s, { subject, body, instr: formValue(e, 'instr'), styleMsgIds: styleIds }), apiKey);
+    const draft = ReplyTrackingLib.refineWithGemini(Object.assign({}, s, { subject, body, instr: instr, styleMsgIds: styleIds }), apiKey);
     const warn = refineWarningText_(draft) ? t('compose.checkRewrite') + refineWarningText_(draft) : '';
-    const styleNote = s.ownStyle ? (draft.styleUsed ? t('style.rewritten', draft.styleUsed) + ' ' : t('style.plainFallback') + ' ') : '';
+    const styleNote = styleIds.length ? (draft.styleUsed ? t('style.rewritten', draft.styleUsed) + ' ' : t('style.plainFallback') + ' ') : '';
     s.offeredHash = ReplyTrackingLib.hashOffered(draft.body); s.offeredBy = 'gemini'; saveComposeSession(s);   // Gemini wrote what the card now offers
-    return updateTo(buildDraftCard(s.mode === 'new' ? draft.subject : subject, draft.body, (styleNote + warn).trim()));
+    return buildDraftCard(s.mode === 'new' ? draft.subject : subject, draft.body, (styleNote + warn).trim());
   } catch (err) {
-    return updateTo(buildDraftCard(subject, body, ReplyTrackingLib.getAiStatus() && ReplyTrackingLib.getAiStatus().code === 'daily_limit' ? t('compose.aiDaily') : t('compose.aiError')));
+    return buildDraftCard(subject, body, ReplyTrackingLib.getAiStatus() && ReplyTrackingLib.getAiStatus().code === 'daily_limit' ? t('compose.aiDaily') : t('compose.aiError'));
   }
 }
 
@@ -2907,13 +3095,13 @@ function onSendComposed(e) {
 }
 /** Back to the draft card underneath (it keeps what was typed), instead of stacking a second copy of it. */
 function onBackToDraft() {
-  return CardService.newActionResponseBuilder().setNavigation(CardService.newNavigation().popCard()).build();
+  return response_().setNavigation(CardService.newNavigation().popCard()).build();
 }
 
 /** Step 2 of 2. Guarded against double-clicks; the email is logged right after it's sent. */
 function onSendFinal() {
   const lock = LockService.getUserLock();
-  if (!lock.tryLock(3000)) return note(t('compose.sendBusy'));
+  if (!lock.tryLock(15000)) return note(t('compose.sendBusy'));   // an upload may be holding it
   let sentStatus;
   try {
     UP.refresh();   // a double-click's first execution may have set `sending` since this one read the properties
@@ -2958,6 +3146,7 @@ function onSendFinal() {
         if (s.mode === 'new' && s.campaignId) campMarkSent_(s.campaignId, result.threadId);
         markLogged(entry, result.msgId);
         saveThread(result.threadId, entry);
+        refreshTracked_(result.threadId, entry);
         if (!result.recipientsOk) status = t('send.checkRecipients');
         else if (result.threaded === false) status = t('send.notThreaded');
       }
@@ -2969,7 +3158,7 @@ function onSendFinal() {
     lock.releaseLock();
   }
   // Home rebuilt after the lock is released: popToRoot alone showed Gmail's cached copy (the campaign row still said "Join"; TEST, 12 Dec 2026).
-  return CardService.newActionResponseBuilder()
+  return response_()
     .setNotification(CardService.newNotification().setText(ui(sentStatus)))
     .setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage()))
     .build();
@@ -2999,7 +3188,7 @@ function onRestoreHistory() {
 /** Rebuilds the registry from the log. Returns { added, updated, gone, messages, total, truncated } or { error }. */
 function restoreHistory_() {
   {
-    const r = ReplyTrackingLib.fetchHistory(identityToken(), CODE_VERSION);
+    const r = cfgLib_().fetchHistory(identityToken(), CODE_VERSION);   // cfgLib_: personal IMA addresses count
     if (!r || !r.ok) return { error: restoreErrorText_(r) };
     const started = Date.now();
     const map = getThreadMap();
@@ -3039,6 +3228,11 @@ function restoreHistory_() {
       messages += (t.done || []).length;
     });
     if (Object.keys(props).length) UP.setProperties(props);
+    if (added || updated) {
+      const sub = {};
+      Object.keys(props).forEach(k => { sub[k.slice(2)] = JSON.parse(props[k]); });
+      try { if (Date.now() - started < 12000) refreshInquiryStates_(sub, 8000, true); } catch (e) { /* "My inquiries" or the next check */ }
+    }
     if (untrackedNow.length) {                                     // not registered, never offered again; tracking one again fetches its entry from the log
       const ids = untrackedIds_();
       untrackedNow.forEach(id => { if (ids.indexOf(id) === -1) ids.push(id); });
@@ -3226,7 +3420,7 @@ function buildEvidenceCard() {
   if (ids.length) footer_(builder, button(t('ev.uploadSelected'), 'onEvidenceUpload'), button(t('ev.back'), 'onEvidenceBack'));
   return builder.build();
 }
-function onEvidenceBack() { return CardService.newActionResponseBuilder().setNavigation(CardService.newNavigation().popCard().updateCard(buildSettingsCard())).build(); }
+function onEvidenceBack() { return response_().setNavigation(CardService.newNavigation().popCard().updateCard(buildSettingsCard())).build(); }
 
 function onEvidenceTurnOn(e) {
   if (formValues(e, 'evAgree').indexOf('yes') === -1) return note(t('ev.mustAgree'));
@@ -3243,7 +3437,7 @@ function onEvidenceTurnOff() {
     if (!r || !r.ok) return note(evErrorText_(r && r.error, true));
     UP.setProperty('evConsent', JSON.stringify({ state: 'withdrawn', at: r.at || new Date().toISOString() }));
     evClear_();
-    return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(ui(t('ev.turnedOff'))))
+    return response_().setNotification(CardService.newNotification().setText(ui(t('ev.turnedOff'))))
       .setNavigation(CardService.newNavigation().popCard().updateCard(buildSettingsCard())).build();
   } catch (err) { return note(String(err.message || err)); }
 }
@@ -3264,6 +3458,7 @@ function onEvidenceUpload(e) {
 }
 /** Thread card "Upload": this conversation goes first and the card is redrawn in place with its new state (cloud icon). */
 function onEvidenceThread(e) {
+  noteOpenMail_(e);
   const id = e.parameters.threadId;
   if (!evOptedIn_()) return pushTo(buildEvidenceCard());
   // Gmail's Back shows a cached thread card that may still offer Upload: an uploaded or waiting conversation is not queued again.
@@ -3271,7 +3466,7 @@ function onEvidenceThread(e) {
   return updateTo(buildThreadCard(id));
 }
 function evBackToPicker_(text) {
-  const r = CardService.newActionResponseBuilder();
+  const r = response_();
   if (text) r.setNotification(CardService.newNotification().setText(ui(text)));
   return r.setNavigation(CardService.newNavigation().popCard().updateCard(buildEvidenceCard())).build();
 }
@@ -3362,7 +3557,7 @@ function buildSettingsCard() {
   const dc = CardService.newCardSection().setHeader(ui(t('set.daily')));
   const scanOn = !UP.getProperty('scanOff');
   const scan = getScanState();
-  dc.addWidget(row_({ icon: 'radar', text: ui(t('set.dailyText', LIGHT_CHECK_HOURS)), bottom: lastCheckAt_(scan) ? ui(t('set.lastRun', whenText_(lastCheckAt_(scan)))) : '', button: button(t(scanOn ? 'btn.turnOff' : 'btn.turnOn'), 'onToggleDailyScan') }));
+  dc.addWidget(row_({ icon: 'radar', text: ui(t('set.checksText', LIGHT_CHECK_HOURS)), bottom: lastCheckAt_(scan) ? ui(t('set.lastRun', whenText_(lastCheckAt_(scan)))) : '', button: button(t(scanOn ? 'btn.turnOff' : 'btn.turnOn'), 'onToggleDailyScan') }));
   const remindOn = !UP.getProperty('remindOff');
   dc.addWidget(row_({ icon: 'mail', text: ui(t('set.remindText')), bottom: ui(t(scanOn ? 'set.remindHint' : 'set.remindNeedsDaily')), button: button(t(remindOn ? 'btn.turnOff' : 'btn.turnOn'), 'onToggleReminder') }));
   if (campaignsSaved_().length || UP.getProperty('campMailOff')) {
@@ -3412,7 +3607,7 @@ function buildKeyCard() {
 function onSaveKey(e) {
   const key = formValue(e, 'geminiKey').trim();
   if (key) PropertiesService.getScriptProperties().setProperty('GEMINI_API_KEY', key);
-  return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(ui(t('saved'))))
+  return response_().setNotification(CardService.newNotification().setText(ui(t('saved'))))
     .setNavigation(CardService.newNavigation().popCard().updateCard(buildSettingsCard())).build();
 }
 
@@ -3491,7 +3686,8 @@ function debugShowWelcome() { UP.setProperty('forceWelcome', '1'); Logger.log('T
 // ---- "Your writing style": the member picks up to 5 emails THEY wrote; only their message IDs are stored ----
 const STYLE_DEFAULT_QUERY = 'in:sent newer_than:1y';
 /** ticked: IDs to show ticked (the saved choice, or what was ticked before a new search); query: the Gmail search shown below them. */
-function buildStyleCard(ticked, query) {
+function buildStyleCard(ticked, query, from) {
+  const origin = { from: from || 'settings' };
   const max = ReplyTrackingLib.getStyleMaxSamples();
   const c = ReplyTrackingLib.getStyleChoices(query || STYLE_DEFAULT_QUERY, ticked);
   const builder = CardService.newCardBuilder();
@@ -3510,24 +3706,33 @@ function buildStyleCard(ticked, query) {
     c.found.forEach(x => sel.addItem(userText(x.label), x.msgId, false));
     pick.addWidget(sel);
   }
-  pick.addWidget(button(t('style.saveBtn'), 'onStyleSave'));
   builder.addSection(pick);
 
   const search = CardService.newCardSection().setHeader(ui(t('style.findHeader')));
   search.addWidget(CardService.newTextInput().setFieldName('styleQuery').setTitle(ui(t('style.searchField'))).setValue(query || STYLE_DEFAULT_QUERY)
     .setHint(ui(t('style.searchHint'))));
-  search.addWidget(button(t('style.searchBtn'), 'onStyleSearch'));
+  search.addWidget(button(t('style.searchBtn'), 'onStyleSearch', origin));
   builder.addSection(search);
+  footer_(builder, button(t('style.saveBtn'), 'onStyleSave', origin));   // always in view, however long the list
   return builder.build();
 }
 function onStyleChooser() {
   try {
     const saved = savedStyleIds_();
-    return pushTo(buildStyleCard(saved.length ? saved : styleIdsForUse_(), STYLE_DEFAULT_QUERY));   // first visit: the suggestions come pre-ticked
+    return pushTo(buildStyleCard(saved.length ? saved : suggestedStyleIds_(), STYLE_DEFAULT_QUERY));   // before the first approval: suggestions pre-ticked
+  } catch (err) { return pushTo(buildErrorCard(err)); }
+}
+/** "Choose my style emails" on the draft card: the same chooser; approving comes back to the draft, rewritten. */
+function onStyleFromDraft(e) {
+  try {
+    const s = loadComposeSession();
+    s.beforeStyle = { subject: formValue(e, 'subject'), body: formValue(e, 'body'), instr: formValue(e, 'instr') };
+    saveComposeSession(s);
+    return pushTo(buildStyleCard(suggestedStyleIds_(), STYLE_DEFAULT_QUERY, 'draft'));
   } catch (err) { return pushTo(buildErrorCard(err)); }
 }
 function onStyleSearch(e) {
-  try { return updateTo(buildStyleCard(formValues(e, 'styleIds'), formValue(e, 'styleQuery').trim())); }
+  try { return updateTo(buildStyleCard(formValues(e, 'styleIds'), formValue(e, 'styleQuery').trim(), (e.parameters || {}).from)); }
   catch (err) { return note(String(err.message || err)); }
 }
 function onStyleSave(e) {
@@ -3535,7 +3740,12 @@ function onStyleSave(e) {
   const max = ReplyTrackingLib.getStyleMaxSamples();
   if (ids.length > max) return note(t('style.tooMany', max, ids.length));
   UP.setProperty('styleIds', JSON.stringify(ids));
-  return CardService.newActionResponseBuilder()
+  if ((e.parameters || {}).from === 'draft') {
+    const d = loadComposeSession().beforeStyle || { subject: '', body: '', instr: '' };
+    const card = ids.length ? refinedDraftCard_(d.subject, d.body, d.instr) : buildDraftCard(d.subject, d.body, t('style.cleared'));
+    return response_().setNavigation(CardService.newNavigation().popCard().updateCard(card)).build();
+  }
+  return response_()
     .setNotification(CardService.newNotification().setText(ui(ids.length ? t('style.saved', ids.length) : t('style.cleared'))))
     .setNavigation(CardService.newNavigation().popCard().updateCard(buildSettingsCard()))
     .build();
@@ -3544,7 +3754,9 @@ function onSaveLanguage(e) {
   const l = formValue(e, 'lang');
   if (l === 'he' || l === 'en') UP.setProperty('lang', l);
   _str = null;   // reload the texts in the new language for this response
-  return noteAndUpdate(t('saved'), buildSettingsCard());
+  // The whole stack is rebuilt: Back showed Gmail's saved home card in the old language (clicked 25 Dec 2026).
+  return response_().setNotification(CardService.newNotification().setText(ui(t('saved'))))
+    .setNavigation(CardService.newNavigation().popToRoot().updateCard(onHomepage()).pushCard(buildSettingsCard())).build();
 }
 
 function onUploadNowFromSettings() {
@@ -3554,8 +3766,9 @@ function onUploadNowFromSettings() {
 function onToggleDailyScan() {
   let msg;
   try {
-    if (UP.getProperty('scanOff')) { UP.deleteProperty('scanOff'); installScanTrigger(); UP.setProperty('checkTriggerSet', new Date().toISOString()); msg = t('settings.scanTurnedOn'); }
-    else { UP.setProperty('scanOff', '1'); removeScanTrigger(); msg = t('settings.scanTurnedOff'); }
+    if (UP.getProperty('scanOff')) { UP.deleteProperty('scanOff'); msg = t('settings.scanTurnedOn'); }
+    else { UP.setProperty('scanOff', '1'); msg = t('settings.checksOff'); }
+    installScanTrigger(); UP.setProperty('syncTriggerSet', new Date().toISOString());   // it keeps running either way
   } catch (err) { msg = t('settings.bgError', String(err.message || err)); }
   return noteAndUpdate(msg, buildSettingsCard());
 }
@@ -3636,7 +3849,7 @@ function onSaveProfile(e) {
   try {
     saveProfileFromForm_(e);
     const back = e.parameters && e.parameters.from === 'settings' ? buildSettingsCard() : buildFinishedCard();
-    return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(ui(t('profile.saved'))))
+    return response_().setNotification(CardService.newNotification().setText(ui(t('profile.saved'))))
       .setNavigation(CardService.newNavigation().popCard().updateCard(back)).build();
   } catch (err) { return note(String(err.message || err)); }
 }
@@ -3680,7 +3893,7 @@ function buildAiTestCard(r) {
 }
 function onRemoveGeminiKey() {
   PropertiesService.getScriptProperties().deleteProperty('GEMINI_API_KEY');
-  return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(ui(t('settings.keyRemoved'))))
+  return response_().setNotification(CardService.newNotification().setText(ui(t('settings.keyRemoved'))))
     .setNavigation(CardService.newNavigation().popCard().updateCard(buildSettingsCard())).build();
 }
 
