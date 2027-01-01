@@ -424,3 +424,11 @@ html:not(.ready) :is(.lay,.knob,.mods,.zm,.dock){transition:none!important}
 .vp:has(img){background:none}
 .ins img{height:auto}
 @media(max-width:480px){.cue{padding-inline:18px;font-size:.98rem;max-width:calc(100vw - 24px)}}
+
+/* updating the add-on (install page): the command first, then three steps */
+.upd{background:var(--tint)}.uh{display:flex;justify-content:space-between;align-items:end;flex-wrap:wrap;gap:20px 48px;margin-block-end:28px}.uh .lead{margin-block-start:14px;max-width:34em}.uh .os{margin:0}
+.upd .cmd{display:flex;align-items:center;gap:20px 32px;padding:24px 28px}.upd .cmd code{flex:1;min-width:0}.upd .cmd button{flex:none;margin:0;background:var(--red);color:#fff;min-height:52px;padding-inline:28px;font-size:1.08rem}
+.upd ol{list-style:none;margin:32px 0 0;padding:0;counter-reset:u;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 40px}.upd li{counter-increment:u;display:grid;grid-template-columns:36px minmax(0,1fr);gap:14px;line-height:1.55}.upd li::before{content:counter(u);display:grid;place-items:center;width:36px;height:36px;border-radius:50%;background:var(--ink);color:#fff;font-weight:800}
+.upd .fine{margin-block-start:28px}.fine.have{font-size:1.08rem;color:var(--ink);margin-block-start:24px}
+@media(max-width:860px){.upd ol{grid-template-columns:minmax(0,1fr)}.upd .cmd{flex-direction:column;align-items:stretch;padding:18px}}
+.ph .lead+.ctas{margin-block-start:28px}
